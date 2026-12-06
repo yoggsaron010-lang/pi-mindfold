@@ -43,9 +43,12 @@ test("metadata and activity lines disappear only from compact projection while t
     assert.doesNotMatch(collapsed, /用户目的：|PRIVATE/);
     assert.match(collapsed, /结果完整保留/);
     assert.equal(turnLabel(store.current), "检查项目配置");
-    store.current.expanded = true;
+    controller.toggleRecord(store.current);
+    component.render(80);
+    assert.doesNotMatch(component.render(80).join("\n"), /PRIVATE/);
+    controller.toggleItem("thinking", [...store.messages.keys()][0]);
     const expanded = component.render(80).join("\n");
-    assert.match(expanded, /用户目的：检查项目配置/);
+    assert.doesNotMatch(expanded, /用户目的：/);
     assert.match(expanded, /PRIVATE/);
     assert.equal(original.content[1].text, "用户目的：检查项目配置\n\n# 正文\n\n结果完整保留");
     const status = message("Turn intent: Inspect config\nActivity intent: Read files\n");

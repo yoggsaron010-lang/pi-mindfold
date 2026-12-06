@@ -105,14 +105,16 @@ test("codemode asks for an English intent comment and either comment form is rea
   assert.equal(intentFor({ code: 'text("// Intent: not a leading comment");' }, "codemode", "en"), "Run batch tool script");
 });
 
-test("English public activity lines are parsed only in English mode", () => {
+test("public activity lines are parsed in either language while guidelines match the active language", () => {
   const complete = { complete: true };
   assert.equal(readPublicActivity(text("Activity intent: Check reload recovery\n"), { language: "en" }).intent, "Check reload recovery");
   assert.equal(readPublicActivity(text("activity INTENT: Inspect config"), { ...complete, language: "en" }).intent, "Inspect config");
   assert.equal(readPublicActivity(text("Activity in"), { language: "en" }).kind, "pending");
   assert.equal(readPublicActivity(text("Activity intent: Check"), { language: "en" }).kind, "pending");
-  assert.equal(readPublicActivity(text("活动意图：检查配置\n"), { language: "en" }).kind, "body");
-  assert.equal(readPublicActivity(text("Activity intent: Check\n"), { language: "zh-CN" }).kind, "body");
+  assert.equal(readPublicActivity(text("活动意图：检查配置\n"), { language: "en" }).intent, "检查配置");
+  assert.equal(readPublicActivity(text("Activity intent: Check\n"), { language: "zh-CN" }).intent, "Check");
+  assert.equal(readPublicActivity(text("    Activity intent: Check\n"), { language: "en" }).kind, "body");
+  assert.equal(readPublicActivity(text("\t活动意图：检查\n"), { language: "zh-CN" }).kind, "body");
   assert.equal(readPublicActivity(text("Activity intent: Check\n\n# Result\n\nBody"), { language: "en" }).kind, "body");
 
   const event = { systemPromptOptions: {} };
@@ -121,6 +123,34 @@ test("English public activity lines are parsed only in English mode", () => {
   assert.equal(event.systemPromptOptions.promptGuidelines.length, 1);
   assert.match(event.systemPromptOptions.promptGuidelines[0], /"Activity intent: /);
   assert.ok(!event.systemPromptOptions.promptGuidelines.includes(PUBLIC_ACTIVITY_GUIDELINE));
+});
+
+test("cross-language activity intent in zh-CN mode updates Thinking/stage without leaking into body", () => {
+  initTheme("dark", false);
+  const handlers = new Map();
+  const tui = { requestRender() {} };
+  const theme = { fg: (_color, value) => value, italic: (value) => value };
+  const ctx = { mode: "tui", cwd: process.cwd(), sessionManager: { buildContextEntries: () => [], getSessionDir: () => undefined },
+    ui: { theme, setWidget(_key, factory) { factory?.(tui, theme); } } };
+  const plugin = mindfold({ on: (name, fn) => handlers.set(name, fn), registerCommand() {}, appendEntry() {} });
+  void plugin;
+  try {
+    handlers.get("session_start")({}, ctx);
+    handlers.get("before_agent_start")({ prompt: "检查配置", systemPromptOptions: { promptGuidelines: [] } });
+    const message = { role: "assistant", timestamp: 500, stopReason: "toolUse", content: [
+      { type: "thinking", thinking: "PRIVATE" },
+      { type: "text", text: "Activity intent: Inspect config\n" },
+    ] };
+    handlers.get("message_start")({ message });
+    handlers.get("message_update")({ message, assistantMessageEvent: { type: "text_end" } });
+    handlers.get("message_end")({ message });
+    const view = new AssistantMessageComponent(message);
+    const rendered = clean(view.render(80));
+    assert.match(rendered, /▸ Thinking — Inspect config/);
+    assert.doesNotMatch(rendered, /Activity intent:/);
+  } finally {
+    handlers.get("session_shutdown")();
+  }
 });
 
 test("a missing sidecar is labelled in the configured language", () => {
@@ -196,7 +226,8 @@ test("with PI_MINDFOLD_LANG=en the real SDK session uses English prompts, comman
     });
     await session.prompt("Inspect the fixture then answer");
     assert.equal(calls, 2);
-    assert.ok(frames.some((frame) => frame.trim() === "Thinking — Check streaming state"));
+    assert.ok(frames.some((frame) => frame.includes("▸ Thinking — Check streaming state")));
+    assert.ok(frames.every((frame) => !frame.includes("PRIVATE_SDK_THINKING")));
     assert.ok(frames.filter((frame) => frame.includes("Thinking")).every((frame) => !frame.includes("Activity intent:")), "the raw status line is hidden while Thinking shows it");
     assert.match(frames.at(-1), /Full final answer/);
     assert.ok(prompts.every((prompt) => prompt.includes("Activity intent:") && !prompt.includes("活动意图")));

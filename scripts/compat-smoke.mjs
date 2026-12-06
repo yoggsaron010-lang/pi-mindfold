@@ -38,7 +38,8 @@ try {
   }
   const codemode = tools.find((tool) => tool.name === "codemode");
   assert.ok(codemode, "configured native codemode missing");
-  if (host.version === "1.3.0") assert.equal(typeof codemode.reachesTools, "function");
+  const [major, minor] = String(host.version ?? "").split(".").map(Number);
+  if (major > 1 || (major === 1 && minor >= 3)) assert.equal(typeof codemode.reachesTools, "function");
   assert.equal(codemode.parameters.required.length, 1, "grammar input must retain one required field");
   console.log(JSON.stringify({
     hostVersion: host.version, hostPackage: fileURLToPath(packageUrl), tuiVersion: tui.version,

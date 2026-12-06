@@ -1,29 +1,45 @@
-# Verification — 0.2.0
+# Verification — 0.4.0
 
-Validated against locally installed Pi 1.0.0 and Pi 1.3.0 with Node.js v24.16.0. The active managed installation is Pi 1.3.0; both versions pass all 64 tests without regressions. See `COMPATIBILITY.md` for upgrade evidence and actual installed-extension checks.
+- **Date**: 2026-12-06
+- **Release**: `0.4.0`
+- **Runtime**: Node.js `v24.16.0` on Pi **1.5.0** and Pi **1.8.0**
 
-## Summary
+## Automated test and package summary
 
-- `npm test`: 64 passed, 0 failed.
-- `npm run check`: all JavaScript and vendored TypeScript syntax checks passed.
-- Packaged artifact: `artifacts/pi-compact-thinking-0.2.0.tgz`.
+| Check | Pi 1.5.0 | Pi 1.8.0 |
+|---|---|---|
+| `npm test` | 160 passed, 0 failed, 0 skipped | 160 passed, 0 failed, 0 skipped |
+| `npm run check` | Passed | Passed |
+| `node --import ./tests/host-imports.mjs ./scripts/compat-smoke.mjs` | 18 extensions, 0 errors, 35 tools, `/mindfold`, `externalModelCalls: 0` | 18 extensions, 0 errors, 35 tools, `/mindfold`, `externalModelCalls: 0` |
+| `npm pack --dry-run` | 32 files packaged (`pi-mindfold-0.4.0.tgz`; tests, scripts, and local drafts excluded) | 32 files packaged (`pi-mindfold-0.4.0.tgz`; tests, scripts, and local drafts excluded) |
 
-## What was added & verified in 0.2.0
+## Verified 0.4.0 behaviors
 
-- **Thinking activity intent**: In collapsed mode, `Thinking` automatically appends ` — <intent>` when the model outputs a brief public progress line (format: `活动意图：...`).
-- **Privacy preservation**: Only explicit public text blocks are parsed; hidden thinking/reasoning blocks are never inspected or disclosed.
-- **Phase transition**: A new assistant message or `thinking_start` event resets the intent back to clean `Thinking`; starting a tool call immediately transitions to the tool card with `displaySummary`.
-- **Zero extra model calls**: Uses structured system prompt guidelines (`PUBLIC_ACTIVITY_GUIDELINE`) to instruct the model to prepend the single status line; no secondary LLM inference, proxy, or extra API keys required.
-- **Native fullscreen & streaming**: Verified in `tests/fullscreen.test.mjs` and `tests/thinking-intent-sdk.test.mjs` that the label renders properly, mouse toggles work, input focus is preserved, and terminal line widths are strictly respected.
+- **Whole-turn records & stages**:
+  - Live turns stay open while active and fold automatically only on `agent_settled`, leaving assistant response text readable outside.
+  - Explicit leading public `Activity intent:` lines (English and Chinese) form chronological stages (`current stage` open, earlier stages folded); manual overrides survive streaming, new stages, and parent folds; single-message tool-before-stage-switch ordering preserves earlier stage ownership.
+- **Hierarchical indentation & grouped tool summaries**:
+  - Nested structure shifts two spaces right per level (`record → stage → Thinking / tools → native details`), translating mouse `x` / `width` hitboxes and clamping cleanly on narrow terminals.
+  - Adjacent matching calls group within the same record, stage, batch, parent, and source segment (`A → B → A`, body text, and Thinking blocks remain barriers); clicking expands all members' native Pi components in place with editor focus preserved.
+  - Each assistant message provides an independent `▸ Thinking — <public intent>` row (falling back to `▸ Thinking` when no public label is emitted).
+  - Pending interactive tool calls keep controls visible under `[needs attention]` even through folded ancestors; missing-first-host fallback and synthetic-to-native state sync keep headers and outputs consistent.
+- **Compaction, reload, and Turns navigation**:
+  - Active compaction migrates Thinking and stage overrides only via unambiguous retained-message identity mappings (settled compaction skips unnecessary snapshots); reloads and tree switches reset transient overrides and default history records closed.
+  - `Turns` directory (`‹ 1/3 ›  [Turns]`, `/mindfold`, `/mindfold prev|next|turns|start|status`, and `/compact-thinking` alias) jumps directly to response bodies or turn starts while preserving editor focus.
+- **Live Pi 1.8.0 demo & documentation verification**:
+  - Real Pi `1.8.0` fullscreen `InteractiveMode` sessions captured English demos ([`assets/demo-collapse.gif`](./assets/demo-collapse.gif), [`assets/demo-turns.gif`](./assets/demo-turns.gif), [`assets/demo-collapsed.png`](./assets/demo-collapsed.png), [`assets/demo-expanded.png`](./assets/demo-expanded.png)), visually checked for 2-space indentation, folding transitions, Turns scrolling, and zero CJK leakage.
+  - All local links and heading anchors verified across `README.md`, `README.zh-CN.md`, `COMPATIBILITY.md`, `VERIFICATION.md`, and `THIRD_PARTY.md`.
 
-## Pre-existing verified features (from 0.1.1)
+## Reproduce checks
 
-- Full Pi 1.0.0 and 1.3.0 compatibility across all regression suites.
-- Built-in command conflict avoided via `/compact-thinking`.
-- Lazy reattachment of historical tool components across `/reload` and `/resume`.
-- `codemode` grammar constrained sampling and MCP `reachesTools` contract preserved.
-- Lossless sidecar storage for oversized nested outputs (> 64 KB).
-- Exact parallel/serial start order replay via `compact-thinking.tool-start`.
+With Node.js `22.19+` and Pi installed, run from the repository root:
 
-Original installation settings backup:
-`C:/Users/yoggs/.pi/agent/settings.json.before-compact-thinking-20261016-235653.bak`
+```sh
+npm test
+npm run check
+node --import ./tests/host-imports.mjs ./scripts/compat-smoke.mjs
+npm pack --dry-run --json
+git diff --check
+```
+
+To target another installed Pi release, set `COMPACT_PI_ROOT` to that host's `@earendil-works/pi-coding-agent` package directory before running `npm test` or `compat-smoke.mjs`.

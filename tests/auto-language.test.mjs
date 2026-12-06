@@ -90,7 +90,7 @@ test("automatic language follows each SDK request across tool loops and history 
       };
       await session.prompt(prompt);
       assert.equal(inference - start, 2, JSON.stringify({ errors, lastMessage: session.messages.at(-1) }));
-      assert.ok(frames.some((frame) => frame.trim() === (english ? "Thinking — Check configuration" : "Thinking — 检查配置")));
+      assert.ok(frames.some((frame) => frame.split("\n").some((line) => line.trim() === (english ? "▸ Thinking — Check configuration" : "▸ Thinking — 检查配置"))));
       assert.ok(frames.every((frame) => !frame.includes("Turn intent:") && !frame.includes("用户目的：")));
       const saved = session.sessionManager.getBranch().filter((entry) => entry.type === "custom" && entry.customType === "mindfold.turn-intent");
       assert.equal(saved.at(-1).data.summary, summary);

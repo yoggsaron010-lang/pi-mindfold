@@ -1,11 +1,8 @@
 import { normalizeDisplaySummary } from "../vendor/pi-tool-explain/display-summary.js";
 import { messages, resolveLanguage } from "./locale.js";
 
-const ACTIVITY_MARKERS = {
-  "zh-CN": { labels: ["活动意图：", "活动意图:"], pattern: /^\s*活动意图[：:][ \t]*([^\r\n]*)(?:\r?\n|$)/u },
-  en: { labels: ["activity intent:"], pattern: /^\s*activity intent:[ \t]*([^\r\n]*)(?:\r?\n|$)/iu },
-};
-function activityMarker(language) { return ACTIVITY_MARKERS[language] ?? ACTIVITY_MARKERS["zh-CN"]; }
+const ACTIVITY_LABELS = ["活动意图：", "活动意图:", "activity intent:"];
+const ACTIVITY_PATTERN = /^(?:[ \t]*\r?\n)*(?:活动意图[：:]|activity intent:)[ \t]*([^\r\n]*)(?:\r?\n|$)/iu;
 
 export function publicActivityGuideline(language = resolveLanguage()) { return messages(language).activityGuideline; }
 
@@ -18,16 +15,15 @@ export function assistantPublicText(message) {
 }
 
 /** Only explicit public text can supply an activity intent. Never read thinking. */
-export function readPublicActivity(message, { offset = 0, complete = false, language = resolveLanguage() } = {}) {
+export function readPublicActivity(message, { offset = 0, complete = false } = {}) {
   const source = assistantPublicText(message);
   const text = source.slice(offset);
   if (!text.trim()) return { kind: "empty" };
-  const trimmed = text.trimStart().toLowerCase();
-  const marker = activityMarker(language);
-  if (!complete && marker.labels.some((label) => label.startsWith(trimmed))) {
+  const trimmed = text.replace(/^(?:[ \t]*\r?\n)*/, "").toLowerCase();
+  if (!complete && trimmed && ACTIVITY_LABELS.some((label) => label.startsWith(trimmed))) {
     return { kind: "pending", range: { start: offset, end: source.length } };
   }
-  const match = marker.pattern.exec(text);
+  const match = ACTIVITY_PATTERN.exec(text);
   if (!match) return { kind: "body" };
   // Wait for a line terminator or text_end before publishing an unfinished phrase.
   if (!complete && !match[0].endsWith("\n")) {
@@ -40,12 +36,12 @@ export function readPublicActivity(message, { offset = 0, complete = false, lang
   return { kind: "status", intent, range };
 }
 
-/** Remove only the active public status line from the compact projection.
- * The original message and expanded transcript retain it verbatim. */
-export function compactAssistantContent(message, range, extraRange) {
+/** Project public content without mutating the source; ranges refer only to text.
+ * Parent layers may retain received thinking in its original content order. */
+export function compactAssistantContent(message, range, extraRange, { keepThinking = false } = {}) {
   let position = 0;
   let textBlocks = 0;
-  return (message.content ?? []).filter((block) => block.type !== "thinking").map((block) => {
+  return (message.content ?? []).filter((block) => keepThinking || block.type !== "thinking").map((block) => {
     if (block.type !== "text" || typeof block.text !== "string") return block;
     if (textBlocks++ > 0) position++; // assistantPublicText joins text blocks with a newline.
     const start = position;

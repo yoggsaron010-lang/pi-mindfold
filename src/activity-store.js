@@ -3,6 +3,7 @@ import { loadDisplayPayload } from "./activity-journal.js";
 import { assistantPublicText, readPublicActivity } from "./thinking-intent.js";
 import { readTurnIntent, userPromptText } from "./turn-intent.js";
 import { requestLanguage, resolveLanguage } from "./locale.js";
+import { assignStage } from "./activity-stage.js";
 
 const messageKeys = new WeakMap();
 function fallbackMessageKey(message) {
@@ -18,21 +19,33 @@ export function messageKey(message) {
 export class ActivityStore {
   groups = [];
   messages = new Map();
+  #assistantSources = new Map();
+  #assistantEntryIds = new Map();
+  // Defensive map copies expose evidence without permitting index mutation.
+  get assistantSources() { return new Map(this.#assistantSources); }
+  get assistantEntryIds() { return new Map(this.#assistantEntryIds); }
   calls = new Map();
+  messageStages = new Map();
+  stageBoundaries = new Set();
   current;
   selected;
   sequence = 0;
   messageSequence = 0;
   activeMessage;
-  constructor({ language = resolveLanguage(), languageMode = language } = {}) {
+  constructor({ language = resolveLanguage(), languageMode = language, clock = Date.now } = {}) {
     this.language = language;
     this.languageMode = languageMode;
+    this.clock = clock;
   }
 
   reset() {
     this.groups = [];
     this.messages.clear();
+    this.#assistantSources.clear();
+    this.#assistantEntryIds.clear();
     this.calls.clear();
+    this.messageStages.clear();
+    this.stageBoundaries.clear();
     this.current = this.selected = undefined;
     this.sequence = 0;
     this.messageSequence = 0;
@@ -40,7 +53,7 @@ export class ActivityStore {
   }
 
   begin() {
-    const group = { id: ++this.sequence, language: this.language, expanded: false, settled: false, calls: [], declared: [], activity: undefined, lastTool: undefined };
+    const group = { id: ++this.sequence, language: this.language, expanded: false, settled: false, stages: [], calls: [], declared: [], activity: undefined, lastTool: undefined, startedAt: this.clock() };
     this.groups.push(group);
     this.current = this.selected = group;
     return group;
@@ -51,7 +64,7 @@ export class ActivityStore {
     this.current.prompt ??= userPromptText(message.content);
   }
 
-  assistant(message, streaming = false, newMessage = false) {
+  assistant(message, streaming = false, newMessage = false, complete = !streaming) {
     if (message?.role !== "assistant") return;
     const group = this.current ?? this.begin();
     const base = fallbackMessageKey(message);
@@ -65,19 +78,37 @@ export class ActivityStore {
     messageKeys.set(message, key);
     const boundGroup = this.messages.get(key) ?? group;
     this.messages.set(key, boundGroup);
+    this.#assistantSources.set(key, message);
     this.activeMessage = { key, base, group: boundGroup };
-    return this.updateAssistant(message, streaming, key, boundGroup);
+    return this.updateAssistant(message, streaming, key, boundGroup, complete);
   }
 
-  updateAssistant(message, streaming, key, group) {
-    for (const block of message.content ?? []) {
+  updateAssistant(message, streaming, key, group, complete) {
+    group.firstMessageKey ??= key;
+    // Reconstruct declaration-time ownership in source order. A provider may
+    // emit a toolCall before its first public text; replay must not retroactively
+    // move that call into the later text's stage.
+    let stage = assignStage(this, group, { ...message, content: [] }, key, false);
+    const blocks = message.content ?? [];
+    if (blocks.some((block) => block.type === "thinking" && block.thinking?.trim())) group.hasThinking = true;
+    for (const [index, block] of blocks.entries()) {
+      if (block.type === "text") {
+        // A following block proves this text block ended, including labels
+        // completed without a newline before a tool call.
+        stage = assignStage(this, group, { ...message, content: blocks.slice(0, index + 1) }, key, complete || index < blocks.length - 1);
+      }
       if (block.type !== "toolCall") continue;
       if (!this.calls.has(block.id)) {
-        this.calls.set(block.id, { id: block.id, name: block.name, args: block.arguments, group, batch: key, started: false });
+        this.calls.set(block.id, { id: block.id, name: block.name, args: block.arguments, group, stage, batch: key, started: false });
       } else {
         this.calls.get(block.id).args = block.arguments;
       }
       if (!group.declared.includes(block.id)) group.declared.push(block.id);
+    }
+    stage = assignStage(this, group, message, key, complete);
+    if (["error", "aborted", "length"].includes(message.stopReason)) {
+      group.assistantError = true;
+      stage.assistantError = true;
     }
     if (streaming && (group.activity?.kind !== "thinking" || group.activity.key !== key)) {
       group.activity = { kind: "thinking", key };
@@ -89,7 +120,7 @@ export class ActivityStore {
   }
 
   startThinking(message) {
-    const group = this.assistant(message);
+    const group = this.assistant(message, false, false, false);
     if (!group) return;
     group.activity = { kind: "thinking", key: messageKey(message) };
     group.thinkingTextOffset = assistantPublicText(message).length;
@@ -100,6 +131,7 @@ export class ActivityStore {
     const key = messageKey(message);
     const group = this.messages.get(key);
     if (!group) return;
+    assignStage(this, group, message, key, complete);
     const label = readTurnIntent(message, { complete });
     if (label.summary && !group.intentSummary) group.intentSummary = label.summary;
     if (group.activity?.kind !== "thinking" || group.activity.key !== key) return;
@@ -121,6 +153,9 @@ export class ActivityStore {
     const group = previous?.group ?? parent?.group ?? this.current ?? this.begin();
     const call = previous ?? { id: event.toolCallId, group };
     Object.assign(call, { name: event.toolName ?? previous?.name, args: event.args ?? previous?.args, parent: event.parentToolCallId ?? previous?.parent, started: true });
+    if (!group.stages.length) group.stages.push({ id: `stage:tool:${call.id}`, group });
+    if (parent) call.stage = parent.stage;
+    else call.stage ??= group.stages.at(-1);
     call.batch ??= parent?.batch ?? call.id;
     this.calls.set(call.id, call);
     if (!group.calls.includes(call.id)) {
@@ -171,6 +206,7 @@ export class ActivityStore {
   settle() {
     if (!this.current) return;
     this.current.settled = true;
+    this.current.endedAt ??= this.clock();
     this.current.thinkingStatusRange = undefined;
     const last = this.current.lastVisibleTool;
     this.current.activity = last ? { kind: "tool", id: last } : undefined;
@@ -230,6 +266,7 @@ export class ActivityStore {
         this.user(message);
       } else if (message.role === "assistant") {
         const group = this.assistant(message, false, true);
+        if (typeof entry.id === "string" && entry.id) this.#assistantEntryIds.set(messageKey(message), entry.id);
         this.text(message, { complete: true });
         this.finishPending(message);
         if (group && ["stop", "aborted", "error", "length"].includes(message.stopReason)) this.settle();
@@ -240,5 +277,10 @@ export class ActivityStore {
       }
     }
     this.settle();
+    // Replay has no reliable request clock. Never invent an elapsed duration.
+    for (const group of this.groups) {
+      delete group.startedAt;
+      delete group.endedAt;
+    }
   }
 }

@@ -1,312 +1,334 @@
 import { test, before } from "node:test";
 import assert from "node:assert/strict";
 import { AssistantMessageComponent, ToolExecutionComponent, createReadToolDefinition, initTheme } from "@earendil-works/pi-coding-agent";
-import { Text, visibleWidth } from "@earendil-works/pi-tui";
-import { ActivityStore } from "../src/activity-store.js";
+import { Box, Container, MouseRegion, Text, visibleWidth, stripTerminalSequences } from "@earendil-works/pi-tui";
+import { ActivityStore, messageKey } from "../src/activity-store.js";
 import { CompactController } from "../src/controller.js";
 
 before(() => initTheme("dark", false));
-const clean = (lines) => lines.join("\n").replace(/\x1b\][^\x07]*(?:\x07|\x1b\\)/g, "").replace(/\x1b\[[0-?]*[ -/]*[@-~]/g, "");
+const clean = (lines) => lines.map(stripTerminalSequences).join("\n");
 const assistant = (timestamp, content, stopReason = "toolUse") => ({ role: "assistant", timestamp, content, stopReason });
 const theme = { fg: (_color, text) => text, italic: (text) => text };
-
-function harness() {
-  const store = new ActivityStore();
-  const controller = new CompactController(store);
-  const tui = { requestRender() {}, mode: "fullscreen" };
+function harness(t) {
+  const store = new ActivityStore(), controller = new CompactController(store);
+  const tui = { requestRender() {} };
   let widget;
-  const ctx = { mode: "tui", cwd: process.cwd(), ui: { theme, setWidget(_key, factory) { if (factory) widget = factory(tui, theme); } } };
-  controller.attach(ctx);
+  controller.attach({ mode: "tui", cwd: process.cwd(), ui: { theme, setWidget(_key, factory) { widget = factory?.(tui, theme); } } });
   store.begin();
+  t.after(() => controller.dispose());
   function tool(id, name = "read", parentToolCallId) {
     const args = { path: `${id}.txt`, displaySummary: `检查 ${id} 的配置` };
     const call = store.startTool({ toolCallId: id, toolName: name, args, parentToolCallId });
     const definition = createReadToolDefinition(process.cwd());
-    if (parentToolCallId) {
-      controller.definitions.set(name, { definition });
-      controller.startNested(call);
-      return controller.nested.get(id);
-    }
-    const component = new ToolExecutionComponent(name, id, args, {}, definition, tui, ctx.cwd);
-    component.markExecutionStarted();
-    component.setArgsComplete();
+    controller.definitions.set(name, { definition });
+    if (parentToolCallId) { controller.startNested(call); return controller.nested.get(id); }
+    const component = new ToolExecutionComponent(name, id, args, {}, definition, tui, process.cwd());
+    component.markExecutionStarted(); component.setArgsComplete();
     return component;
   }
-  return { store, controller, tui, ctx, tool, get widget() { return widget; } };
+  return { store, controller, tui, tool, get widget() { return widget; } };
+}
+const click = (component, y = component.__compactRenderedTools?.[0]?.row ?? (component.__mindfoldRecord ? 1 : 0), x = 3) => component.handleMouse({ type: "click", button: "left", x, y, width: 80, height: 200 });
+
+test("every tool keeps a single private-by-default intent line; independent details persist across tools and output", (t) => {
+  const h = harness(t), a = h.tool("first"), b = h.tool("second");
+  a.updateResult({ content: [{ type: "text", text: Array.from({ length: 120 }, (_, i) => `RESULT_${i}`).join("\n") }], isError: false });
+  assert.match(clean(a.render(80)), /^  ▸ ✓ read — 检查 first 的配置$/m);
+  assert.doesNotMatch(clean(a.render(80)), /first.txt|RESULT/);
+  b.render(80); a.render(80); click(a);
+  assert.match(clean(a.render(80)), /RESULT_119/);
+  click(b); b.render(80);
+  h.tool("third"); a.updateResult({ content: [{ type: "text", text: "NEW_OUTPUT" }], isError: false });
+  assert.match(clean(a.render(80)), /NEW_OUTPUT/);
+  assert.deepEqual([...h.controller.expandedTools], ["first", "second"]);
+  click(a); assert.doesNotMatch(clean(a.render(80)), /NEW_OUTPUT/);
+  assert.ok(h.controller.expandedTools.has("second"));
+});
+
+test("parallel roots and recursively nested calls aggregate in actual start order exactly once, with item-local clicks", (t) => {
+  const h = harness(t);
+  h.store.assistant(assistant(42, ["a", "b"].map(id => ({ type: "toolCall", id, name: "read", arguments: {} }))));
+  const a = h.tool("a", "codemode"), b = h.tool("b");
+  const n = h.tool("a/1", "read", "a"), deep = h.tool("a/1/1", "read", "a/1");
+  n.updateResult({ content: [{ type: "text", text: "NESTED_OUTPUT" }], isError: true });
+  deep.updateResult({ content: [{ type: "text", text: "DEEP_OUTPUT" }], isError: false });
+  const text = clean([...a.render(80), ...b.render(80), ...n.render(80)]);
+  assert.equal(text.split("\n").filter((line) => !line.includes("执行中")).length, 4);
+  assert.ok(text.indexOf("检查 b 的配置") < text.indexOf("检查 a/1 的配置"));
+  assert.doesNotMatch(text, /OUTPUT|\.txt/);
+  a.render(80); click(a, a.__compactRenderedTools.find((entry) => entry.id === "a/1").row); assert.match(clean(a.render(80)), /NESTED_OUTPUT/);
+  assert.doesNotMatch(clean(a.render(80)), /DEEP_OUTPUT/);
+  h.controller.toggleItem("tool", "a/1/1"); assert.match(clean(a.render(80)), /DEEP_OUTPUT/);
+  assert.equal(b.render(80).length, 0);
+});
+
+test("received thinking is private until its summary opens; body clicks and parent folds preserve selection", (t) => {
+  const h = harness(t);
+  const m = assistant(1, [{ type: "thinking", thinking: "PRIVATE_REASONING" }, { type: "text", text: "# BODY" }], "stop");
+  h.store.assistant(m); h.store.text(m, { complete: true, finished: true }); h.store.settle();
+  const view = new AssistantMessageComponent(m);
+  assert.doesNotMatch(clean(view.render(80)), /PRIVATE_REASONING|Thinking/);
+  h.controller.toggleRecord(h.store.current);
+  assert.match(clean(view.render(80)), /^  ▸ Thinking$/m);
+  assert.doesNotMatch(clean(view.render(80)), /PRIVATE_REASONING/);
+  click(view, h.controller.bodyAnchors.get(h.store.current).row);
+  assert.doesNotMatch(clean(view.render(80)), /PRIVATE_REASONING/);
+  click(view, h.controller.itemLocations.get(`thinking:${messageKey(m)}`).row);
+  assert.match(clean(view.render(80)), /PRIVATE_REASONING/);
+  assert.match(clean(view.render(80)), /^  ▾ Thinking$/m);
+  const tool = h.tool("next"); tool.render(80); click(tool); tool.render(80);
+  h.controller.toggleItem("thinking", "next");
+  assert.ok(h.controller.expandedTools.has("next"));
+  h.controller.toggleRecord(h.store.current);
+  assert.doesNotMatch(clean(view.render(80)), /PRIVATE_REASONING/);
+  assert.match(clean(view.render(80)), /BODY/);
+  h.controller.toggleRecord(h.store.current);
+  assert.match(clean(view.render(80)), /PRIVATE_REASONING/);
+});
+
+test("streamed reasoning stays private behind one intent summary, retains order when opened and never resets selection", (t) => {
+  const h = harness(t);
+  const m = assistant(200, [{ type: "thinking", thinking: "" },
+    { type: "text", text: "用户目的：检查顺序\n活动意图：公开阶段\n" }]);
+  h.store.assistant(m, true, true); h.store.text(m, { complete: true });
+  const view = new AssistantMessageComponent(m); view.updateContent(m, true);
+  assert.match(clean(view.render(80)), /^    ▸ Thinking — 公开阶段$/m);
+  assert.doesNotMatch(clean(view.render(80)), /用户目的：|活动意图：/);
+  assert.equal(h.controller.recordOverrides.size, 0);
+  assert.equal(h.controller.stageOverrides.size, 0);
+  m.content[0].thinking = "REASON_ONE";
+  view.updateContent(m, true);
+  let output = clean(view.render(80));
+  assert.doesNotMatch(output, /REASON_ONE|用户目的：|活动意图：/);
+  click(view, h.controller.itemLocations.get(`thinking:${messageKey(m)}`).row);
+  assert.match(clean(view.render(80)), /REASON_ONE/);
+  m.content.push({ type: "text", text: "FIRST_BODY" }, { type: "thinking", thinking: "REASON_TWO" },
+    { type: "text", text: "> 活动意图：引用不应删除\n\nLAST_BODY" });
+  h.store.text(m, { complete: true }); view.updateContent(m, true);
+  output = clean(view.render(80));
+  for (const [a, b] of [["REASON_ONE", "FIRST_BODY"], ["FIRST_BODY", "REASON_TWO"], ["REASON_TWO", "LAST_BODY"]]) {
+    assert.ok(output.indexOf(a) < output.indexOf(b));
+    assert.equal(output.split(a).length - 1, 1);
+  }
+  assert.match(output, /引用不应删除/);
+  assert.equal(h.controller.recordOverrides.get(h.store.current), true);
+  assert.equal(h.controller.expandedThinking.has(messageKey(m)), true);
+  const body = h.controller.bodyAnchors.get(h.store.current);
+  assert.match(view.render(80)[body.row], /活动意图：公开阶段/);
+  h.controller.toggleRecord(h.store.current);
+  assert.doesNotMatch(clean(view.render(80)), /REASON_ONE|REASON_TWO/);
+  assert.match(clean(view.render(80)), /FIRST_BODY/);
+  h.controller.toggleRecord(h.store.current);
+  assert.match(clean(view.render(80)), /REASON_TWO/);
+  assert.equal(m.content[0].thinking, "REASON_ONE");
+});
+
+for (const reason of ["aborted", "error", "length", "toolUse"]) {
+  test(`queued or ${reason} before start has a safe header and optional complete native details`, (t) => {
+    const h = harness(t), args = { path: "SECRET_PATH" };
+    h.store.assistant(assistant(80, [{ type: "toolCall", id: "queued", name: "read", arguments: args }], reason));
+    const tool = new ToolExecutionComponent("read", "queued", args, {}, createReadToolDefinition(process.cwd()), h.tui, process.cwd());
+    const text = clean(tool.render(80));
+    assert.match(text, reason === "toolUse" ? /queued read/ : /✗ read/);
+    assert.doesNotMatch(text, /SECRET_PATH|Operation|Unknown error/);
+    click(tool); assert.match(clean(tool.render(80)), /SECRET_PATH/);
+    assert.equal(h.store.calls.get("queued").started, false);
+  });
 }
 
-test("collapsed native components show only the latest tool and its Chinese intent", () => {
-  const h = harness();
-  try {
-    const a = h.tool("first");
-    const b = h.tool("latest");
-    a.updateResult({ content: [{ type: "text", text: "old output" }], isError: false });
-    assert.equal(clean(a.render(80)), "");
-    const text = clean(b.render(80));
-    assert.match(text, /latest.txt/);
-    assert.match(text, /↳ 检查 latest 的配置/);
-    assert.doesNotMatch(text, /first.txt/);
-  } finally { h.controller.dispose(); }
+test("native call and result custom controls remain clickable without local collapse or renderer rebuild", (t) => {
+  const h = harness(t); let clicks = 0;
+  h.store.startTool({ toolCallId: "custom", toolName: "custom", args: {} });
+  const control = label => ({ render: () => [label], invalidate() {}, handleMouse(e) { if (e.type === "click") { clicks++; return { handled: true }; } } });
+  const tool = new ToolExecutionComponent("custom", "custom", {}, {}, { renderCall: () => control("CALL_BUTTON"), renderResult: () => control("RESULT_BUTTON") }, h.tui, process.cwd());
+  // Pending custom interactions are a safety exception to default folding.
+  assert.match(clean(tool.render(80)), /needs attention/);
+  assert.match(clean(tool.render(80)), /CALL_BUTTON/);
+  tool.updateResult({ content: [], isError: false });
+  tool.render(80); click(tool); const lines = tool.render(80), native = tool.callRendererComponent;
+  for (const label of ["CALL_BUTTON", "RESULT_BUTTON"]) {
+    const row = lines.findIndex((l) => stripTerminalSequences(l).includes(label));
+    click(tool, row, stripTerminalSequences(lines[row]).indexOf(label));
+  }
+  assert.equal(clicks, 2); assert.equal(tool.expanded, true); assert.equal(tool.callRendererComponent, native);
+  assert.ok(h.controller.expandedTools.has("custom"));
 });
 
-test("any length of thinking collapses to one Thinking line and expands without altering source", () => {
-  const h = harness();
-  try {
-    const thinking = Array.from({ length: 100 }, (_, i) => `思考原文 ${i}`).join("\n");
-    const message = assistant(1, [{ type: "thinking", thinking }]);
-    h.store.assistant(message, true);
-    const component = new AssistantMessageComponent(message);
-    assert.equal(clean(component.render(80)).trim(), "Thinking");
-    h.store.current.expanded = true;
-    const expanded = clean(component.render(80));
-    assert.match(expanded, /思考原文 0/);
-    assert.match(expanded, /思考原文 99/);
-    h.store.current.expanded = false;
-    assert.equal(clean(component.render(80)).trim(), "Thinking");
-    assert.equal(message.content[0].thinking, thinking);
-  } finally { h.controller.dispose(); }
+test("history before attach and streamed thinking preserve sources, cached compact views, widths and restoration", (t) => {
+  const args = { path: "historical.txt", displaySummary: "检查历史" }, tui = { requestRender() {} };
+  const historical = new ToolExecutionComponent("read", "history", args, {}, createReadToolDefinition(process.cwd()), tui, process.cwd());
+  historical.updateResult({ content: [{ type: "text", text: "HISTORY_OUTPUT" }], isError: false });
+  const h = harness(t); h.store.startTool({ toolCallId: "history", toolName: "read", args });
+  assert.match(clean(historical.render(80)), /检查历史/); click(historical); assert.match(clean(historical.render(80)), /HISTORY_OUTPUT/);
+  const m = assistant(84, [{ type: "thinking", thinking: "part 0" }]);
+  h.store.assistant(m, true); const view = new AssistantMessageComponent(m); view.updateContent(m, true); view.render(80); const cache = view.__compactView;
+  m.content[0].thinking += " PRIVATE_DELTA"; view.updateContent(m, true); view.render(80);
+  assert.equal(view.__compactView, cache, "hidden thinking does not rebuild public Markdown");
+  assert.doesNotMatch(clean(view.render(80)), /PRIVATE_DELTA/);
+  click(view, h.controller.itemLocations.get(`thinking:${messageKey(m)}`).row);
+  view.render(80);
+  assert.notEqual(view.__compactView, cache);
+  assert.match(clean(view.render(80)), /PRIVATE_DELTA/);
+  assert.equal(h.controller.recordOverrides.size, 1, "only the earlier tool inspection pins the record");
+  for (const width of [0, 1, 8, 20, 80]) for (const line of [...view.render(width), ...historical.render(width), ...h.widget.render(width)]) assert.ok(visibleWidth(line) <= width);
+  const original = m.content[0].thinking;
+  h.controller.dispose(); assert.match(clean(view.render(80)), /PRIVATE_DELTA/); assert.equal(m.content[0].thinking, original);
 });
 
-test("expanded native results restore every received line; final Markdown stays visible", () => {
-  const h = harness();
-  try {
-    const a = h.tool("first");
-    const output = Array.from({ length: 120 }, (_, i) => `RESULT_${i}`).join("\n");
-    a.updateResult({ content: [{ type: "text", text: output }], isError: false });
-    const message = assistant(2, [{ type: "thinking", thinking: "hidden final thinking" }, { type: "text", text: "# 完整正文\n\n第一段\n\n最后一段" }], "stop");
-    h.store.assistant(message, true);
-    h.store.text(message);
-    h.store.settle();
-    const component = new AssistantMessageComponent(message);
-    const body = clean(component.render(80));
-    assert.match(body, /完整正文/);
-    assert.match(body, /最后一段/);
-    assert.doesNotMatch(body, /hidden final thinking|Thinking/);
-    assert.doesNotMatch(clean(a.render(80)), /RESULT_119/);
-    h.controller.toggle(true);
-    const expanded = clean(a.render(80));
-    assert.match(expanded, /RESULT_0/);
-    assert.match(expanded, /RESULT_119/);
-    assert.equal(a.result.content[0].text, output);
-    assert.match(clean(component.render(80)), /hidden final thinking/);
-  } finally { h.controller.dispose(); }
+test("plain containers stay private but late and partial interactive controls stay visible", (t) => {
+  const h = harness(t);
+  const box = new Box(0, 0), container = new Container();
+  container.addChild(new Text("ORDINARY_SECRET_ARGUMENT", 0, 0)); box.addChild(container);
+  h.store.startTool({ toolCallId: "ordinary", toolName: "ordinary", args: {} });
+  const ordinary = new ToolExecutionComponent("ordinary", "ordinary", {}, {}, { renderCall: () => box }, h.tui, process.cwd());
+  assert.doesNotMatch(clean(ordinary.render(80)), /ORDINARY_SECRET_ARGUMENT|needs attention/);
+  let renders = 0;
+  const button = () => new MouseRegion(new Text("APPROVAL_BUTTON", 0, 0), () => ({ handled: true }));
+  h.store.startTool({ toolCallId: "delayed", toolName: "delayed", args: {} });
+  const delayed = new ToolExecutionComponent("delayed", "delayed", { ready: false }, {}, {
+    renderCall: (args) => { renders++; const wrapper = new Container(); wrapper.addChild(args.ready ? button() : new Text("waiting", 0, 0)); return wrapper; },
+  }, h.tui, process.cwd());
+  assert.doesNotMatch(clean(delayed.render(80)), /waiting|APPROVAL_BUTTON/);
+  delayed.updateArgs({ ready: true });
+  assert.match(clean(delayed.render(80)), /APPROVAL_BUTTON/);
+  assert.match(clean(delayed.render(80)), /needs attention/);
+  assert.notEqual(delayed.argsPending, true, "deferred arguments are flushed on hosts that defer them");
+  const count = renders; delayed.render(80); delayed.render(80);
+  assert.equal(renders, count, "unchanged compact paints do not rebuild native renderers");
+  delayed.updateResult({ content: [], isError: false }, true);
+  assert.match(clean(delayed.render(80)), /APPROVAL_BUTTON/);
+  delayed.updateResult({ content: [], isError: false }, false);
+  assert.doesNotMatch(clean(delayed.render(80)), /APPROVAL_BUTTON|needs attention/);
 });
 
-test("nested tools replace their root visually and recover full results on expansion", () => {
-  const h = harness();
-  try {
-    const root = h.tool("root", "codemode");
-    const first = h.tool("root/1", "read", "root");
-    const latest = h.tool("root/2", "read", "root");
-    latest.updateResult({ content: [{ type: "text", text: "nested latest output" }], isError: false });
-    first.updateResult({ content: [{ type: "text", text: "nested older output" }], isError: true });
-    assert.match(clean(root.render(80)), /root\/2.txt/);
-    assert.doesNotMatch(clean(root.render(80)), /root\/1.txt/);
-    h.store.current.expanded = true;
-    const expanded = clean(root.render(80));
-    assert.match(expanded, /nested older output/);
-    assert.match(expanded, /nested latest output/);
-  } finally { h.controller.dispose(); }
+test("folded failures and attention labels use distinct error and warning colors", (t) => {
+  const h = harness(t), colors = [];
+  h.controller.theme = { ...theme, fg: (color, value) => { colors.push(color); return value; } };
+  const failed = h.tool("failed");
+  failed.updateResult({ content: [], isError: true });
+  assert.match(clean(failed.render(80)), /✗ read/);
+  assert.ok(colors.includes("error")); colors.length = 0;
+  h.store.startTool({ toolCallId: "attention", toolName: "attention", args: {} });
+  const pending = new ToolExecutionComponent("attention", "attention", {}, {}, {
+    renderCall: () => new MouseRegion(new Text("APPROVAL", 0, 0), () => ({ handled: true })),
+  }, h.tui, process.cwd());
+  pending.render(80); assert.ok(colors.includes("warning"));
 });
 
-test("parallel roots and nested calls expand in actual start order within their assistant batch", () => {
-  const h = harness();
-  try {
-    h.store.assistant(assistant(42, [
-      { type: "toolCall", id: "a", name: "codemode", arguments: {} },
-      { type: "toolCall", id: "b", name: "read", arguments: {} },
-    ]));
-    const a = h.tool("a", "codemode");
-    const b = h.tool("b");
-    h.tool("a/1", "read", "a");
-    h.store.current.expanded = true;
-    const expanded = clean([...a.render(80), ...b.render(80)]);
-    assert.ok(expanded.indexOf("b.txt") < expanded.indexOf("a/1.txt"));
-    assert.equal(expanded.match(/b.txt/g)?.length, 1);
-  } finally { h.controller.dispose(); }
-});
-
-test("widget clicks toggle only the selected dialogue without requesting focus", () => {
-  const h = harness();
-  try {
-    assert.match(clean(h.widget.render(80)), /\[Collapse\]/);
-    const result = h.widget.handleMouse({ type: "click", button: "left", x: 2, y: 0, width: 80, height: 1 });
-    assert.equal(result.handled, true);
-    assert.equal(result.focus, undefined);
-    assert.match(clean(h.widget.render(80)), /\[Expanded\]/);
-    const first = h.store.current;
-    h.store.begin();
-    assert.equal(h.store.current.expanded, false);
-    h.controller.select(-1);
-    assert.equal(h.store.selected, first);
-    h.controller.toggle(false);
-    assert.equal(first.expanded, false);
-  } finally { h.controller.dispose(); }
-});
-
-test("narrow terminals and resize keep all rendered lines within width", () => {
-  const h = harness();
-  try {
-    const message = assistant(3, [{ type: "thinking", thinking: "很长的思考" }, { type: "text", text: "中文 Markdown **正文**" }], "stop");
-    h.store.assistant(message, true);
-    const component = new AssistantMessageComponent(message);
-    for (const expanded of [false, true]) {
-      h.store.current.expanded = expanded;
-      for (const width of [1, 8, 20, 80]) {
-        for (const line of [...component.render(width), ...h.widget.render(width)]) assert.ok(visibleWidth(line) <= width);
-      }
-    }
-  } finally { h.controller.dispose(); }
-});
-
-test("history tools created before session_start acquire intent and remain visible when expanded", () => {
-  const args = { path: "historical.txt", displaySummary: "检查历史工具输出" };
-  const tui = { requestRender() {} };
-  const tool = new ToolExecutionComponent("read", "historical", args, {}, createReadToolDefinition(process.cwd()), tui, process.cwd());
-  tool.updateResult({ content: [{ type: "text", text: "HISTORICAL_RESULT" }], isError: false });
-  const h = harness();
-  try {
-    h.store.startTool({ toolCallId: "historical", toolName: "read", args });
-    assert.match(clean(tool.render(80)), /↳ 检查历史工具输出/);
-    h.store.current.expanded = true;
-    assert.match(clean(tool.render(80)), /HISTORICAL_RESULT/);
-  } finally { h.controller.dispose(); }
-});
-
-test("multiple historical siblings created before attach are all visible on the first expanded frame", () => {
-  const tui = { requestRender() {} };
+test("queued roots retain their declared physical host when another sibling starts first", (t) => {
+  const h = harness(t);
+  h.store.assistant(assistant(90, ["a", "b"].map((id) => ({ type: "toolCall", id, name: "read", arguments: { path: id, displaySummary: `Inspect ${id}` } }))));
   const definition = createReadToolDefinition(process.cwd());
-  const tools = ["history-a", "history-b"].map((id) => {
-    const tool = new ToolExecutionComponent("read", id, { path: `${id}.txt` }, {}, definition, tui, process.cwd());
-    tool.updateResult({ content: [{ type: "text", text: `OUTPUT_${id}` }], isError: false });
-    return tool;
-  });
-  const h = harness();
-  try {
-    h.controller.definitions.set("read", { definition });
-    const message = assistant(80, ["history-a", "history-b"].map((id) => ({ type: "toolCall", id, name: "read", arguments: { path: `${id}.txt` } })));
-    h.store.assistant(message);
-    for (const id of ["history-a", "history-b"]) {
-      h.store.startTool({ toolCallId: id });
-      h.store.result({ toolCallId: id, result: { content: [{ type: "text", text: `OUTPUT_${id}` }] } });
-    }
-    h.store.current.expanded = true;
-    const output = clean(tools.flatMap((tool) => tool.render(80)));
-    assert.match(output, /OUTPUT_history-a/);
-    assert.match(output, /OUTPUT_history-b/);
-    assert.equal(output.match(/OUTPUT_history-b/g)?.length, 1);
-  } finally { h.controller.dispose(); }
+  const roots = ["a", "b"].map((id) => new ToolExecutionComponent("read", id, { path: id }, {}, definition, h.tui, process.cwd()));
+  roots[0].render(80); roots[1].render(80);
+  const before = h.controller.itemLocations.get("tool:a").component;
+  h.controller.toggleItem("tool", "a");
+  h.store.startTool({ toolCallId: "b", toolName: "read" });
+  const rendered = clean(roots.flatMap((root) => root.render(80)));
+  assert.equal(h.controller.itemLocations.get("tool:a").component, before);
+  assert.equal(h.controller.itemLocations.get("tool:b").component, before);
+  assert.equal(roots[1].__compactRenderedTools.length, 0);
+  assert.ok(rendered.indexOf("Inspect b") < rendered.indexOf("Inspect a"));
+  assert.equal((rendered.match(/Inspect a/g) ?? []).length, 1);
+  assert.ok(h.controller.expandedTools.has("a"));
 });
 
-test("custom tool controls remain clickable while native local collapse is disabled", () => {
-  const h = harness();
+test("controls contain only turn navigation and never use group.expanded as UI authority", (t) => {
+  const h = harness(t); h.store.current.expanded = true;
+  assert.equal(clean(h.widget.render(80)), "‹ 1/1 ›  [Turns]");
+  assert.equal(h.controller.toggle, undefined);
+  const result = h.widget.handleMouse({ type: "click", button: "left", x: 11, y: 0, width: 80, height: 1 });
+  assert.equal(result.handled, true); assert.equal(result.focus, undefined); assert.equal(h.controller.directory.open, true);
+});
+
+test("proxy AssistantMessageComponent forwards messageId and timestamp to markdownTransformers when supported", (t) => {
+  const h = harness(t);
+  const seen = [];
+  const message = assistant(4567, [{ type: "text", text: "TRANSFORMER_BODY" }], "stop");
+  h.store.assistant(message);
+  h.store.text(message, { complete: true, finished: true });
+  h.store.settle();
+  const view = new AssistantMessageComponent(message, false, undefined, undefined, 1, [
+    (markdown, context) => { seen.push({ messageId: context.messageId, timestamp: context.timestamp }); return markdown; },
+  ], "msg-id-42", 4567);
+  const output = clean(view.render(80));
+  assert.match(output, /TRANSFORMER_BODY/);
+  if ("messageId" in view) {
+    assert.ok(seen.length > 0);
+    assert.deepEqual(seen.at(-1), { messageId: "msg-id-42", timestamp: 4567 });
+  }
+});
+
+test("hierarchical indentation shifts each open level right while keeping body unindented and mouse coordinates accurate", (t) => {
+  const h = harness(t);
+  const msg = assistant(700, [
+    { type: "thinking", thinking: "INDENTED_THOUGHT" },
+    { type: "text", text: "Activity intent: StageOne\nUNINDENTED_BODY" },
+    { type: "toolCall", id: "root", name: "read", arguments: { path: "root.txt", displaySummary: "根工具" } },
+  ], "toolUse");
+  h.store.assistant(msg, false, true);
+  h.store.text(msg, { complete: true });
+  const assistantView = new AssistantMessageComponent(msg);
+  const root = h.tool("root");
+  root.updateResult({ content: [{ type: "text", text: "ROOT_DETAIL_LINE" }], isError: false });
+  const child = h.tool("child", "read", "root");
+  child.updateResult({ content: [{ type: "text", text: "CHILD_DETAIL_LINE" }], isError: false });
+  const grandchild = h.tool("grand", "read", "child");
+  grandchild.updateResult({ content: [{ type: "text", text: "GRAND_DETAIL_LINE" }], isError: false });
+
+  assistantView.render(80);
+  root.render(80);
+  h.controller.toggleItem("thinking", messageKey(msg));
+  h.controller.toggleItem("tool", "root");
+  const assistantOutput = clean(assistantView.render(80));
+  assert.match(assistantOutput, /^▾ 执行中 · 3 个工具/m);
+  assert.match(assistantOutput, /^  ▾ StageOne · 3 个工具/m);
+  assert.match(assistantOutput, /^    ▾ Thinking$/m);
+  assert.match(assistantOutput, /^       INDENTED_THOUGHT/m);
+  assert.match(assistantOutput, /^ UNINDENTED_BODY/m);
+
+  const toolOutput = clean(root.render(80));
+  assert.match(toolOutput, /^    ▾ ✓ read — 检查 root 的配置/m);
+  assert.match(toolOutput, /^      .*ROOT_DETAIL_LINE/m);
+  assert.match(toolOutput, /^      ▸ ✓ read — 检查 child 的配置/m);
+  assert.match(toolOutput, /^        ▸ ✓ read — 检查 grand 的配置/m);
+
+  for (const width of [0, 1, 4, 8, 20, 42]) {
+    for (const line of [...assistantView.render(width), ...root.render(width)]) assert.ok(visibleWidth(line) <= width);
+  }
+
+  const plain = harness(t);
+  const plainMsg = assistant(701, [
+    { type: "thinking", thinking: "PLAIN_THOUGHT" },
+    { type: "text", text: "PLAIN_BODY" },
+    { type: "toolCall", id: "p_root", name: "read", arguments: { path: "p.txt", displaySummary: "无阶段根" } },
+  ], "toolUse");
+  plain.store.assistant(plainMsg, false, true);
+  plain.store.text(plainMsg, { complete: true });
+  const plainView = new AssistantMessageComponent(plainMsg);
+  const plainRoot = plain.tool("p_root");
+  plain.tool("p_child", "read", "p_root");
+  plainView.render(80);
+  plain.controller.toggleItem("thinking", messageKey(plainMsg));
+  const plainOut = clean([...plainView.render(80), ...plainRoot.render(80)]);
+  assert.match(plainOut, /^▾ 执行中 · 2 个工具/m);
+  assert.match(plainOut, /^  ▾ Thinking$/m);
+  assert.match(plainOut, /^     PLAIN_THOUGHT/m);
+  assert.match(plainOut, /^ PLAIN_BODY/m);
+  assert.match(plainOut, /^  ▸ running read — 检查 p_root 的配置/m);
+  assert.match(plainOut, /^    ▸ running read — 检查 p_child 的配置/m);
+
+  const auth = harness(t);
   let clicks = 0;
-  try {
-    h.store.startTool({ toolCallId: "interactive", toolName: "interactive", args: {} });
-    const tool = new ToolExecutionComponent("interactive", "interactive", {}, {}, {
-      renderCall: () => ({ render: () => ["CUSTOM_BUTTON"], invalidate() {}, handleMouse(event) { if (event.type === "click") { clicks++; return { handled: true }; } } }),
-      renderResult: () => new Text("result", 0, 0),
-    }, h.tui, process.cwd());
-    tool.updateResult({ content: [], isError: false });
-    h.store.current.expanded = true;
-    const lines = tool.render(80);
-    const y = lines.findIndex((line) => clean([line]).includes("CUSTOM_BUTTON"));
-    tool.handleMouse({ type: "click", button: "left", x: 3, y, width: 80, height: lines.length });
-    assert.equal(clicks, 1);
-    assert.equal(tool.expanded, true);
-  } finally { h.controller.dispose(); }
-});
-
-for (const reason of ["aborted", "error", "length"]) {
-  test(`a tool whose arguments terminate with ${reason} remains visible without execution_start`, () => {
-    const h = harness();
-    try {
-      const message = assistant(81, [{ type: "toolCall", id: "pending", name: "read", arguments: { path: "partial.txt" } }], reason);
-      h.store.assistant(message);
-      const tool = new ToolExecutionComponent("read", "pending", { path: "partial.txt" }, {}, createReadToolDefinition(process.cwd()), h.tui, process.cwd());
-      tool.updateResult({ content: [{ type: "text", text: "Operation aborted or failed" }], isError: true });
-      h.store.settle();
-      for (const expanded of [false, true]) {
-        h.store.current.expanded = expanded;
-        assert.match(clean(tool.render(80)), /Operation aborted or failed/);
-      }
-    } finally { h.controller.dispose(); }
-  });
-}
-
-test("expanded tools show streaming and queued arguments before execution_start", () => {
-  const h = harness();
-  try {
-    const message = assistant(82, [{ type: "toolCall", id: "queued", name: "read", arguments: { path: "queued.txt" } }]);
-    h.store.assistant(message);
-    const tool = new ToolExecutionComponent("read", "queued", { path: "queued.txt" }, {}, createReadToolDefinition(process.cwd()), h.tui, process.cwd());
-    h.store.current.expanded = true;
-    assert.match(clean(tool.render(80)), /queued.txt/);
-  } finally { h.controller.dispose(); }
-});
-
-test("clicking expanded thinking never locally folds the thinking text", () => {
-  const h = harness();
-  try {
-    const message = assistant(83, [{ type: "thinking", thinking: "THINKING_STAYS_EXPANDED" }]);
-    h.store.assistant(message, true);
-    h.store.current.expanded = true;
-    const component = new AssistantMessageComponent(message);
-    const lines = component.render(80);
-    const y = lines.findIndex((line) => clean([line]).includes("THINKING_STAYS_EXPANDED"));
-    component.handleMouse({ type: "click", button: "left", x: 3, y, width: 80, height: lines.length });
-    assert.match(clean(component.render(80)), /THINKING_STAYS_EXPANDED/);
-  } finally { h.controller.dispose(); }
-});
-
-test("clicking expanded native results does not rebuild them through a local collapse", () => {
-  const h = harness();
-  try {
-    const tool = h.tool("click-result");
-    tool.updateResult({ content: [{ type: "text", text: "CLICK_RESULT" }], isError: false });
-    h.store.current.expanded = true;
-    const lines = tool.render(80);
-    const call = tool.callRendererComponent;
-    const y = lines.findIndex((line) => clean([line]).includes("CLICK_RESULT"));
-    tool.handleMouse({ type: "click", button: "left", x: 3, y, width: 80, height: lines.length });
-    assert.equal(tool.expanded, true);
-    assert.equal(tool.callRendererComponent, call);
-  } finally { h.controller.dispose(); }
-});
-
-test("thinking-only streaming reuses the visible view and leaves source reasoning intact", () => {
-  const h = harness();
-  try {
-    const message = assistant(84, [{ type: "thinking", thinking: "part 0" }]);
-    h.store.assistant(message, true);
-    const component = new AssistantMessageComponent(message);
-    component.updateContent(message, true);
-    component.render(80);
-    const visible = component.__compactView;
-    const outerChildren = component.contentContainer.children.slice();
-    for (let i = 1; i <= 20; i++) {
-      const next = { ...message, content: [{ type: "thinking", thinking: `part ${i}` }] };
-      h.store.assistant(next, true);
-      component.updateContent(next, true);
-      assert.equal(clean(component.render(80)).trim(), "Thinking");
-      assert.equal(component.__compactView, visible);
-      assert.deepEqual(component.contentContainer.children, outerChildren);
-    }
-    h.store.current.expanded = true;
-    assert.match(clean(component.render(80)), /part 20/);
-    assert.equal(component.lastMessage.content[0].thinking, "part 20");
-  } finally { h.controller.dispose(); }
-});
-
-test("shutdown and reload restore native prototype methods", () => {
-  const render = AssistantMessageComponent.prototype.render;
-  const toolRender = ToolExecutionComponent.prototype.render;
-  const h = harness();
-  assert.notEqual(AssistantMessageComponent.prototype.render, render);
-  h.controller.dispose();
-  assert.equal(AssistantMessageComponent.prototype.render, render);
-  assert.equal(ToolExecutionComponent.prototype.render, toolRender);
-  const next = harness();
-  next.controller.dispose();
-  assert.equal(AssistantMessageComponent.prototype.render, render);
+  auth.store.startTool({ toolCallId: "auth", toolName: "custom", args: {} });
+  const authTool = new ToolExecutionComponent("custom", "auth", {}, {}, {
+    renderCall: () => new MouseRegion(new Text("INDENTED_APPROVAL", 0, 0), (e) => { if (e.type === "click") clicks++; return { handled: true }; }),
+  }, auth.tui, process.cwd());
+  const authLines = clean(authTool.render(80)).split("\n");
+  const authRow = authLines.findIndex((line) => line.includes("INDENTED_APPROVAL"));
+  assert.ok(authRow >= 0);
+  assert.equal(click(authTool, authRow, 0), undefined);
+  assert.equal(clicks, 0);
+  assert.equal(click(authTool, authRow, authLines[authRow].indexOf("INDENTED_APPROVAL"))?.handled, true);
+  assert.equal(clicks, 1);
 });

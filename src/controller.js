@@ -8,16 +8,30 @@ import { hydrateTurnTitles } from "./turn-history.js";
 import { TurnsDirectory } from "./turns-directory.js";
 import { messages } from "./locale.js";
 import { installRenderBridge } from "./render-bridge.js";
+import { hasStages } from "./activity-stage.js";
+import { messageKey } from "./activity-store.js";
+import { toolSourceSegments } from "./tool-group.js";
 
 export class CompactController {
   assistants = new Set();
   tools = new Set();
   nested = new Map();
   instances = new Map();
+  batchHosts = new Map();
+  syntheticTools = new WeakSet();
+  syntheticState = new WeakMap();
+  resolvingTool = 0;
   definitions = new Map();
   runs = new Map();
   anchors = new Map();
   bodyAnchors = new Map();
+  expandedTools = new Set();
+  expandedThinking = new Set();
+  itemLocations = new Map();
+  recordOverrides = new Map();
+  stageOverrides = new Map();
+  stageHosts = new Map();
+  toolSegments = new Map();
   constructor(store) {
     this.store = store;
     this.directory = new TurnsDirectory(this);
@@ -37,11 +51,8 @@ export class CompactController {
       const control = {
         render: (width) => {
           const group = this.store.selected ?? this.store.current;
-          const label = group?.expanded ? "[Expanded]" : "[Collapse]";
           const index = this.store.groups.indexOf(group);
-          const navigation = this.store.groups.length > 1 ? `  ‹ ${index + 1}/${this.store.groups.length} ›` : "";
-          const start = group?.expanded ? " ↑" : "";
-          const text = `${theme.fg("accent", label)}${theme.fg("muted", `${start}${navigation}  [Turns]  Ctrl+Alt+T`)}`;
+          const text = theme.fg("muted", `‹ ${index + 1}/${this.store.groups.length} ›  [Turns]`);
           return [...this.directory.render(width), truncateToWidth(text, Math.max(0, width), "")];
         },
         invalidate() {},
@@ -52,19 +63,13 @@ export class CompactController {
         if (event.y !== this.directory.rowCount) return;
         if (event.button !== "left" || !["press", "release", "click"].includes(event.type)) return;
         const group = this.store.selected ?? this.store.current;
-        const labelWidth = visibleWidth(group?.expanded ? "[Expanded]" : "[Collapse]");
         const index = this.store.groups.indexOf(group);
-        const nav = this.store.groups.length > 1 ? `‹ ${index + 1}/${this.store.groups.length} ›` : "";
-        const controlWidth = labelWidth + (group?.expanded ? 2 : 0);
-        const turnsX = controlWidth + (nav ? visibleWidth(nav) + 4 : 2);
+        const nav = `‹ ${index + 1}/${this.store.groups.length} ›`;
+        const turnsX = visibleWidth(nav) + 2;
         let action;
         if (event.x >= turnsX && event.x < turnsX + 7) action = () => this.directory.toggle();
-        else if (event.x < labelWidth) action = () => this.toggle();
-        else if (group?.expanded && event.x === labelWidth + 1) action = () => this.start();
-        else if (nav && event.x >= controlWidth + 2) {
-          if (event.x === controlWidth + 2) action = () => this.select(-1);
-          else if (event.x === controlWidth + 2 + visibleWidth(nav) - 1) action = () => this.select(1);
-        }
+        else if (event.x === 0) action = () => this.select(-1);
+        else if (event.x === visibleWidth(nav) - 1) action = () => this.select(1);
         if (!action) return;
         // Claim the press so repeated clicks are not interpreted as word selection.
         if (event.type === "click") action();
@@ -83,8 +88,9 @@ export class CompactController {
     if (!run) {
       run = {
         owner: this, id: String(group.id), isValid: () => this.store.groups.includes(group),
-        isExpanded: () => group.expanded, label: () => messages(this.store.language).dialogue(group.id),
-        toggle: () => { group.expanded = !group.expanded; this.store.selected = group; this.changed(); },
+        expanded: false,
+        isExpanded: () => run.expanded, label: () => messages(this.store.language).dialogue(group.id),
+        toggle: () => { run.action?.(); run.expanded = !run.expanded; this.changed(); },
       };
       this.runs.set(group, run);
     }
@@ -92,17 +98,80 @@ export class CompactController {
     recordAggregateViewportRegion(component, { run, width, height, titleRow: 0 });
   }
 
-  toggle(expanded) {
-    const group = this.store.selected ?? this.store.current;
-    if (!group || (expanded !== undefined && group.expanded === expanded)) return;
-    const run = this.runs.get(group);
-    const anchor = this.anchors.get(group);
+  rememberToolSegments(message) {
+    const key = messageKey(message);
+    if (key) this.toolSegments.set(key, toolSourceSegments(message));
+  }
+
+  locateItem(kind, id, component, group, row) {
+    this.itemLocations.set(`${kind}:${id}`, { component, group, row });
+  }
+
+  isStageExpanded(stage) {
+    if (!stage || !hasStages(stage.group)) return true;
+    return this.stageOverrides.get(stage.id) ?? (!stage.group.settled && stage.group.stages.at(-1) === stage);
+  }
+
+  toggleStage(stage) {
+    const location = this.itemLocations.get(`stage:${stage.id}`);
+    if (!location) return;
+    this.changeAt(location, () => {
+      const open = !this.isStageExpanded(stage);
+      this.stageOverrides.set(stage.id, open);
+      this.recordOverrides.set(stage.group, true);
+    }, () => this.itemLocations.get(`stage:${stage.id}`)?.row);
+  }
+
+  isRecordExpanded(group) {
+    return this.recordOverrides.get(group) ?? !group.settled;
+  }
+
+  toggleRecord(group) {
+    const location = this.itemLocations.get(`record:${group.id}`);
+    if (!location) return;
+    this.changeAt(location, () => this.recordOverrides.set(group, !this.isRecordExpanded(group)),
+      () => this.itemLocations.get(`record:${group.id}`)?.row);
+  }
+
+  changeAt(location, action, offset) {
+    const run = this.runs.get(location.group);
+    if (!run) { action(); this.changed(); return; }
+    run.action = action;
+    try {
+      toggleAggregateViewportRun(location.component, run, { position: "body", component: location.component, offset });
+    } finally { run.action = undefined; }
+  }
+
+  settle() {
+    const group = this.store.current;
+    if (!group || group.settled) return;
+    const automatic = !this.recordOverrides.has(group);
     const body = this.bodyAnchors.get(group);
-    const position = group.expanded && body
-      ? { position: "body", component: body.component, offset: () => this.bodyAnchors.get(group)?.row }
-      : { position: "end" };
-    if (run && anchor) toggleAggregateViewportRun(anchor, run, position);
-    else { group.expanded = !group.expanded; this.changed(); }
+    if (automatic && body) {
+      this.changeAt({ ...body, group }, () => this.store.settle(), () => this.bodyAnchors.get(group)?.row);
+    } else {
+      this.store.settle();
+      this.changed();
+    }
+  }
+
+  toggleItem(kind, id) {
+    if (kind !== "tool" && kind !== "thinking") return;
+    const location = this.itemLocations.get(`${kind}:${id}`);
+    if (!location) return;
+    const set = kind === "thinking" ? this.expandedThinking : this.expandedTools;
+    const ids = kind === "tool" ? location.members ?? [id] : [id];
+    const action = () => {
+      if (ids.some((member) => set.has(member))) for (const member of ids) set.delete(member);
+      else {
+        for (const member of ids) set.add(member);
+        // Inspecting a detail is explicit interest in the execution record.
+        this.recordOverrides.set(location.group, true);
+        const stage = kind === "thinking" ? this.store.messageStages.get(id) : this.store.calls.get(id)?.stage;
+        if (stage) this.stageOverrides.set(stage.id, true);
+      }
+    };
+    this.changeAt(location, action, () => this.itemLocations.get(`${kind}:${id}`)?.row);
   }
 
   start() {
@@ -142,14 +211,71 @@ export class CompactController {
     this.tui?.requestRender();
   }
 
+  registerTool(component) {
+    if (this.resolvingTool || this.syntheticTools.has(component)) return;
+    this.instances.set(component.toolCallId, component);
+  }
+
+  batchHost(call) {
+    let hosts = this.batchHosts.get(call.group);
+    if (!hosts) { hosts = new Map(); this.batchHosts.set(call.group, hosts); }
+    if (!hosts.has(call.batch)) {
+      // Declaration order wins among real native roots already constructed.
+      // Once chosen, late roots and execution reorder cannot move the anchor.
+      const root = [...this.store.calls.values()].find((entry) => entry.group === call.group
+        && entry.batch === call.batch && !entry.parent && this.instances.has(entry.id)
+        && !this.syntheticTools.has(this.instances.get(entry.id)));
+      if (root) hosts.set(call.batch, this.instances.get(root.id));
+    }
+    return hosts.get(call.batch);
+  }
+
+  syncSyntheticTool(component, call) {
+    if (!component || !call || !this.syntheticTools.has(component)) return;
+    const state = this.syntheticState.get(component) ?? {};
+    const nextArgs = call.args ?? {};
+    let dirty = false;
+    if (state.args !== nextArgs) {
+      component.args = nextArgs;
+      state.args = nextArgs;
+      dirty = true;
+    }
+    if (call.started && !state.started) {
+      component.argsComplete = true;
+      component.executionStarted = true;
+      state.started = true;
+      dirty = true;
+    }
+    const isError = Boolean(call.isError);
+    const partial = Boolean(call.partial);
+    if (call.result && (state.result !== call.result || state.isError !== isError || state.partial !== partial)) {
+      component.result = { ...call.result, isError };
+      component.isPartial = partial;
+      state.result = call.result;
+      state.isError = isError;
+      state.partial = partial;
+      dirty = true;
+    }
+    this.syntheticState.set(component, state);
+    if (dirty) component.updateDisplay();
+  }
+
   resolveTool(call) {
     const existing = this.instances.get(call.id);
-    if (existing) return existing;
+    if (existing) {
+      this.syncSyntheticTool(existing, call);
+      return existing;
+    }
     if (!this.tui) return undefined;
     const definition = this.definitions.get(call.name)?.definition;
-    const component = new ToolExecutionComponent(call.name, call.id, call.args ?? {}, {}, definition, this.tui, this.ctx.cwd);
-    if (call.started) { component.setArgsComplete(); component.markExecutionStarted(); }
-    if (call.result) component.updateResult({ ...call.result, isError: call.isError }, call.partial);
+    let component;
+    this.resolvingTool++;
+    try {
+      component = new ToolExecutionComponent(call.name, call.id, call.args ?? {}, {}, definition, this.tui, this.ctx.cwd);
+      this.syntheticTools.add(component);
+    } finally { this.resolvingTool--; }
+    this.syntheticState.set(component, { args: call.args ?? {} });
+    this.syncSyntheticTool(component, call);
     this.instances.set(call.id, component);
     return component;
   }
@@ -161,8 +287,10 @@ export class CompactController {
   }
 
   updateNested(call) {
-    const component = call && this.nested.get(call.id);
-    if (component && call.result) component.updateResult({ ...call.result, isError: call.isError }, call.partial);
+    const component = call && (this.nested.get(call.id) ?? this.instances.get(call.id));
+    if (!component) return;
+    if (this.syntheticTools.has(component)) this.syncSyntheticTool(component, call);
+    else if (call.parent && call.result) component.updateResult({ ...call.result, isError: call.isError }, call.partial);
   }
 
   clear() {
@@ -172,9 +300,19 @@ export class CompactController {
     this.tools.clear();
     this.nested.clear();
     this.instances.clear();
+    this.batchHosts.clear();
+    this.syntheticTools = new WeakSet();
+    this.syntheticState = new WeakMap();
     this.runs.clear();
     this.anchors.clear();
     this.bodyAnchors.clear();
+    this.expandedTools.clear();
+    this.expandedThinking.clear();
+    this.itemLocations.clear();
+    this.recordOverrides.clear();
+    this.stageOverrides.clear();
+    this.stageHosts.clear();
+    this.toolSegments.clear();
   }
 
   dispose() {

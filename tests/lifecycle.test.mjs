@@ -38,15 +38,23 @@ test("real session.reload rebuilds history before session_start without losing c
       historical = new ToolExecutionComponent("read", "history", args, {}, createReadToolDefinition(directory), tui, directory);
       historical.updateResult({ content: [{ type: "text", text: "RELOAD_HISTORY_OUTPUT" }], isError: false });
     } });
-    assert.match(clean(historical.render(80)), /↳ 检查重载前的历史/);
+    assert.match(clean(historical.render(80)), /执行记录/);
+    assert.doesNotMatch(clean(historical.render(80)), /RELOAD_HISTORY_OUTPUT|— 检查重载前的历史/);
     await session.prompt("/mindfold turns");
     assert.match(clean(widget.render(80)), /检查重载前的历史工具/);
     assert.match(clean(widget.render(80)), /second request/);
     await session.prompt("/mindfold turns");
     await session.prompt("/mindfold prev");
-    await session.prompt("/mindfold expand");
+    // Open the fallback outer record header, then the retained tool row.
+    historical.handleMouse({ type: "click", button: "left", x: 2, y: 0, width: 80, height: 1 });
+    historical.render(80);
+    historical.handleMouse({ type: "click", button: "left", x: 2, y: historical.__compactRenderedTools[0].row, width: 80, height: 1 });
     assert.match(clean(historical.render(80)), /RELOAD_HISTORY_OUTPUT/);
-    assert.match(clean(widget.render(80)), /\[Expanded\]/);
+    assert.doesNotMatch(clean(widget.render(80)), /Collapse|Expanded|Ctrl\+Alt/);
+    for (const action of ["toggle", "expand", "collapse"]) {
+      await session.prompt(`/mindfold ${action}`);
+      assert.match(notices.at(-1), /用法/);
+    }
     await session.prompt("/mindfold status");
     assert.match(notices.at(-1), /2 次对话/);
     sessionManager.appendCompaction("summary of first request", retainedUser, 100);

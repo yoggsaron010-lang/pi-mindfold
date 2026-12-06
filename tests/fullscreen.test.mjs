@@ -14,7 +14,7 @@ class Terminal {
   click(x, y) { this.input?.(`\x1b[<0;${x + 1};${y + 1}M`); this.input?.(`\x1b[<0;${x + 1};${y + 1}m`); }
 }
 
-test("native fullscreen renders public Thinking intent, expands original history and preserves typing focus", () => {
+test("native fullscreen opens thinking only from its summary, body clicks never fold and typing focus stays", () => {
   initTheme("dark", false);
   const terminal = new Terminal();
   const tui = new TuiAltScreen(terminal, false, undefined, { mouse: true, copyOnSelect: false });
@@ -39,96 +39,32 @@ test("native fullscreen renders public Thinking intent, expands original history
   const screen = () => tui.getScreenLines().map(stripTerminalSequences).join("\n");
   try {
     tui.start(); paint();
-    assert.match(screen(), /Thinking/);
     assert.doesNotMatch(screen(), /ORIGINAL_VISIBLE_REASONING/);
+    assert.match(screen(), /▸ Thinking/);
+    terminal.click(2, tui.getScreenLines().map(stripTerminalSequences).findIndex(line => line.includes("▸ Thinking"))); paint();
+    assert.match(screen(), /ORIGINAL_VISIBLE_REASONING/);
     const progress = { ...initial, content: [...initial.content, { type: "text", text: "活动意图：检查当前恢复状态\n" }] };
     store.assistant(progress); store.text(progress);
     component.updateContent(progress, true); paint();
-    assert.match(screen(), /Thinking — 检查当前恢复状态/);
-    assert.doesNotMatch(screen(), /活动意图：/);
-    terminal.click(2, terminal.rows - 2); paint();
     assert.match(screen(), /ORIGINAL_VISIBLE_REASONING/);
-    assert.match(screen(), /活动意图：检查当前恢复状态/);
+    assert.doesNotMatch(screen(), /活动意图：/);
+    terminal.click(2, tui.getScreenLines().map(stripTerminalSequences).findIndex(line => line.includes("ORIGINAL_VISIBLE_REASONING"))); paint();
+    assert.match(screen(), /ORIGINAL_VISIBLE_REASONING/);
+    assert.doesNotMatch(screen(), /活动意图：/);
     assert.equal(tui.getFocusedComponent(), editor);
-    terminal.click(3, terminal.rows - 2); paint();
-    assert.match(screen(), /Thinking — 检查当前恢复状态/);
+    terminal.click(2, tui.getScreenLines().map(stripTerminalSequences).findIndex(line => line.includes("ORIGINAL_VISIBLE_REASONING"))); paint();
+    assert.match(screen(), /ORIGINAL_VISIBLE_REASONING/);
     terminal.input("中");
     assert.equal(editor.getValue(), "中");
     const final = { ...progress, stopReason: "stop", content: [initial.content[0], { type: "text", text: "活动意图：检查当前恢复状态\n\n# 最终正文\n\n内容完整保留" }] };
     store.assistant(final); store.text(final, { complete: true, finished: true }); store.settle();
     component.updateContent(final, false); paint();
-    assert.doesNotMatch(screen(), /Thinking/);
+    assert.match(screen(), /ORIGINAL_VISIBLE_REASONING/, "explicit detail interest survives settlement");
+    terminal.click(2, tui.getScreenLines().map(stripTerminalSequences).findIndex(line => line.includes("▾ Thinking"))); paint();
+    assert.doesNotMatch(screen(), /ORIGINAL_VISIBLE_REASONING/);
+    assert.match(screen(), /▸ Thinking/);
     assert.match(screen(), /内容完整保留/);
     assert.equal(tui.getFocusedComponent(), editor);
-  } finally { controller.dispose(); tui.stop({ preserveScreen: true }); }
-});
-
-test("native fullscreen expansion opens at the run end and the up arrow restores its start without taking focus", () => {
-  initTheme("dark", false);
-  const terminal = new Terminal();
-  const tui = new TuiAltScreen(terminal, false, undefined, { mouse: true, copyOnSelect: false });
-  const store = new ActivityStore();
-  const controller = new CompactController(store);
-  const document = new Container();
-  const widgets = new Container();
-  const editor = new Input();
-  const theme = { fg: (_color, text) => text, italic: (text) => text };
-  controller.attach({ mode: "tui", cwd: process.cwd(), ui: { theme, setWidget(_key, factory) { widgets.clear(); if (factory) widgets.addChild(factory(tui, theme)); } } });
-  const group = store.begin();
-  const message = { role: "assistant", timestamp: 1, stopReason: "toolUse", content: [
-    { type: "thinking", thinking: Array.from({ length: 30 }, (_, i) => `THINKING_${i}`).join("\n") },
-    { type: "toolCall", id: "fixture", name: "read", arguments: { path: "fixture.txt", displaySummary: "读取完整测试文件" } },
-  ] };
-  store.assistant(message);
-  const args = message.content[1].arguments;
-  store.startTool({ toolCallId: "fixture", toolName: "read", args });
-  const component = new ToolExecutionComponent("read", "fixture", args, {}, createReadToolDefinition(process.cwd()), tui, process.cwd());
-  component.markExecutionStarted();
-  component.updateResult({ content: [{ type: "text", text: Array.from({ length: 100 }, (_, i) => `OUTPUT_${i}`).join("\n") }], isError: false });
-  const final = { role: "assistant", timestamp: 2, stopReason: "stop", content: [{ type: "text", text: "FINAL_MARKDOWN" }] };
-  store.assistant(final); store.settle();
-  document.addChild(new Spacer(40));
-  document.addChild(new AssistantMessageComponent(message));
-  document.addChild(component);
-  document.addChild(new AssistantMessageComponent(final));
-  const scroll = new ScrollView(document, { primary: true, follow: "end", scrollbar: "always" });
-  tui.setLayoutRoot(new VStack([
-    { component: new Text("APPLICATION", 0, 0), basis: 1, shrink: 0 },
-    { component: scroll, basis: 0, grow: 1, minSize: 1 },
-    { component: widgets, shrink: 0 },
-    { component: editor, basis: 1, shrink: 0 },
-  ]));
-  tui.setFocus(editor);
-  const paint = () => { tui.renderNow(); tui.renderNow(); };
-  const screen = () => tui.getScreenLines().map(stripTerminalSequences);
-  try {
-    tui.start(); paint();
-    assert.ok(screen().some((line) => line.includes("FINAL_MARKDOWN")));
-    assert.ok(screen()[terminal.rows - 2].includes("[Collapse]"), "control must be immediately above editor");
-    const beforeTop = scroll.scrollTop;
-    terminal.click(2, terminal.rows - 2); paint();
-    assert.equal(group.expanded, true);
-    assert.equal(scroll.isFollowingEnd, false);
-    assert.ok(scroll.scrollTop > beforeTop);
-    assert.ok(screen().some((line) => line.includes("FINAL_MARKDOWN")));
-    assert.ok(screen()[terminal.rows - 2].includes("[Expanded] ↑"));
-    assert.equal(tui.getFocusedComponent(), editor);
-    terminal.click(screen()[terminal.rows - 2].indexOf("↑"), terminal.rows - 2); paint();
-    assert.ok(screen().some((line) => line.includes("THINKING_0")));
-    const thinkingRow = screen().findIndex((line) => line.includes("THINKING_0"));
-    terminal.click(3, thinkingRow); paint();
-    assert.ok(screen().some((line) => line.includes("THINKING_0")));
-    assert.equal(group.expanded, true);
-    assert.equal(tui.getFocusedComponent(), editor);
-    terminal.input("中");
-    assert.equal(editor.getValue(), "中");
-    scroll.scrollBy(45); paint();
-    terminal.click(3, terminal.rows - 2); paint();
-    assert.equal(group.expanded, false, screen().join("\n"));
-    assert.ok(screen().some((line) => line.includes("fixture.txt")));
-    assert.equal(tui.getFocusedComponent(), editor);
-    terminal.columns = 44; terminal.rows = 14; terminal.resize?.(); paint();
-    assert.ok(screen()[terminal.rows - 2].includes("[Collapse]"));
   } finally { controller.dispose(); tui.stop({ preserveScreen: true }); }
 });
 
@@ -182,11 +118,11 @@ test("round arrows navigate to body after thinking in collapsed and expanded his
     arrow(-1); expectBody(1);
     arrow(1); expectBody(2);
     arrow(1); expectBody(3);
-    for (const group of store.groups) group.expanded = true;
+    for (const group of store.groups) controller.recordOverrides.set(group, true);
     paint();
     arrow(-1); expectBody(2);
     arrow(-1); expectBody(1);
-    assert.ok(store.groups.every((group) => group.expanded), "navigation preserves expansion state");
+    assert.ok(store.groups.every((group) => controller.isRecordExpanded(group)), "navigation preserves expansion state");
     terminal.columns = 44; terminal.rows = 14; terminal.resize?.(); paint();
     arrow(1); expectBody(2);
     controller.select(1); paint(); expectBody(3);
@@ -201,7 +137,7 @@ test("round arrows navigate to body after thinking in collapsed and expanded his
     controller.select(-1); paint(); expectBody(3);
     arrow(1);
     assert.equal(store.selected, active);
-    assert.ok(screen()[1].includes("Thinking"), screen().join("\n"));
+    assert.ok(screen()[1].includes("执行中"), screen().join("\n"));
     assert.equal(tui.getFocusedComponent(), editor);
   } finally { controller.dispose(); tui.stop({ preserveScreen: true }); }
 });
@@ -244,7 +180,7 @@ test("Turns menu opens upward, scrolls, selects bodies with mouse and keyboard, 
   };
   try {
     tui.start();
-    store.groups[5].expanded = true;
+    controller.recordOverrides.set(store.groups[5], true);
     paint(); open();
     assert.equal(controller.directory.rowCount, 10, "eight entries plus heading and help");
     assert.match(screen().join("\n"), /Inspect configuration 12/);

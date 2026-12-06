@@ -1,4 +1,5 @@
 import { ActivityStore } from "./src/activity-store.js";
+import { retainedMessageKeys, snapshotMessages } from "./src/retained-messages.js";
 import { CompactController } from "./src/controller.js";
 import { IntentDecorator } from "./src/intent.js";
 import { installRegistryBridge } from "./src/registry-bridge.js";
@@ -10,7 +11,6 @@ import { messages, requestLanguage, resolveLanguage, resolveLanguageMode } from 
 export default function mindfold(pi) {
   const mode = resolveLanguageMode();
   const language = resolveLanguage();
-  const text = messages(language);
   const store = new ActivityStore({ language, languageMode: mode });
   const controller = new CompactController(store);
   const decorator = new IntentDecorator({ language });
@@ -18,15 +18,54 @@ export default function mindfold(pi) {
 
   const restore = (_event, ctx) => {
     controller.clear();
-    store.restore(ctx.sessionManager.buildContextEntries(), ctx.sessionManager.getSessionDir());
+    const entries = ctx.sessionManager.buildContextEntries();
+    store.restore(entries, ctx.sessionManager.getSessionDir());
+    for (const entry of entries) if (entry.type === "message" && entry.message.role === "assistant") controller.rememberToolSegments(entry.message);
     controller.attach(ctx);
   };
   pi.on("session_start", restore);
   pi.on("session_tree", restore);
   pi.on("session_compact", (_event, ctx) => {
-    const active = store.current && !store.current.settled;
+    const previous = store.current;
+    const active = Boolean(previous && !previous.settled);
+    const override = active ? controller.recordOverrides.get(previous) : undefined;
+    const stages = active ? (previous.stages ?? []).filter((stage) => controller.stageOverrides.has(stage.id))
+      .map((stage) => ({ key: stage.boundaryKey ?? stage.firstMessageKey,
+        tools: [...store.calls.values()].filter((call) => call.stage === stage).map((call) => call.id),
+        value: controller.stageOverrides.get(stage.id) })) : undefined;
+    const evidence = active ? snapshotMessages(store.assistantSources, store.assistantEntryIds) : undefined;
+    const callIds = active ? new Set([...store.calls.values()].filter((call) => call.group === previous).map((call) => call.id)) : undefined;
+    const tools = active ? new Set(controller.expandedTools) : undefined;
+    const thinking = active ? new Set(controller.expandedThinking) : undefined;
+    const keys = active ? new Set([...store.messages].filter(([, group]) => group === previous).map(([key]) => key)) : undefined;
     restore(_event, ctx);
-    if (active && store.current) store.current.settled = false;
+    if (active && store.current) {
+      const mapping = retainedMessageKeys(evidence, snapshotMessages(store.assistantSources, store.assistantEntryIds));
+      const retained = [...mapping].some(([oldKey, newKey]) => keys.has(oldKey) && store.messages.get(newKey) === store.current)
+        || [...callIds].some((id) => store.calls.get(id)?.group === store.current);
+      if (!retained) return;
+      store.current.settled = false;
+      store.current.startedAt = previous.startedAt;
+      if (override !== undefined) controller.recordOverrides.set(store.current, override);
+      const stageChoices = new Map();
+      for (const choice of stages) {
+        const mappedKey = mapping.get(choice.key);
+        // A removed boundary must not transfer its choice to another stage.
+        // Only genuinely message-free stages may use stable tool-call anchors.
+        const targets = choice.key !== undefined
+          ? store.current.stages.filter((stage) => mappedKey !== undefined && (stage.boundaryKey ?? stage.firstMessageKey) === mappedKey)
+          : [...new Set(choice.tools.map((id) => store.calls.get(id)).filter((call) => call?.group === store.current).map((call) => call.stage))];
+        if (targets.length !== 1) continue;
+        const choices = stageChoices.get(targets[0]) ?? [];
+        choices.push(choice.value); stageChoices.set(targets[0], choices);
+      }
+      for (const [stage, choices] of stageChoices) if (choices.length === 1) controller.stageOverrides.set(stage.id, choices[0]);
+      for (const id of tools) if (store.calls.get(id)?.group === store.current) controller.expandedTools.add(id);
+      for (const key of thinking) {
+        const nextKey = mapping.get(key);
+        if (keys.has(key) && nextKey !== undefined && store.messages.get(nextKey) === store.current) controller.expandedThinking.add(nextKey);
+      }
+    }
   });
   pi.on("before_agent_start", (event) => {
     const next = requestLanguage(event.prompt, mode, store.language);
@@ -55,14 +94,18 @@ export default function mindfold(pi) {
       if (store.current?.finalResponse) store.begin();
       store.user(event.message);
     }
-    if (event.message.role === "assistant") store.assistant(event.message, true, true);
+    if (event.message.role === "assistant") {
+      store.assistant(event.message, true, true);
+      controller.rememberToolSegments(event.message);
+    }
     controller.changed();
   });
   pi.on("message_update", (event) => {
     if (event.message.role !== "assistant") return;
     const type = event.assistantMessageEvent.type;
     if (type === "thinking_start") store.startThinking(event.message);
-    else store.assistant(event.message, type === "thinking_delta");
+    else store.assistant(event.message, type === "thinking_delta", false, false);
+    controller.rememberToolSegments(event.message);
     if (type === "text_start" || type === "text_delta" || type === "text_end") {
       store.text(event.message, { complete: type === "text_end" });
     }
@@ -71,6 +114,7 @@ export default function mindfold(pi) {
   pi.on("message_end", (event) => {
     if (event.message.role === "assistant") {
       const group = store.assistant(event.message);
+      controller.rememberToolSegments(event.message);
       const finished = ["stop", "aborted", "error", "length"].includes(event.message.stopReason);
       store.text(event.message, { complete: true, finished });
       if (group?.intentSummary && !group.savedIntentSummary) {
@@ -97,19 +141,13 @@ export default function mindfold(pi) {
     controller.changed();
   });
   // agent_end is a low-level boundary; recovery/queued continuations can follow.
-  pi.on("agent_settled", () => { store.settle(); controller.changed(); });
+  pi.on("agent_settled", () => { controller.settle(); });
   pi.on("session_shutdown", () => { controller.dispose(); registryBridge.dispose(); });
 
-  pi.registerShortcut("ctrl+alt+t", {
-    description: text.shortcut,
-    handler: () => controller.toggle(),
-  });
   const commandHandler = async (args, ctx) => {
-    const action = args.trim() || "toggle";
+    const action = args.trim() || "turns";
     if (action === "status") {
       ctx.ui.notify(messages(store.language).status(store.groups.length, decorator.originals.size, [...decorator.skipped]), "info");
-    } else if (["toggle", "expand", "collapse"].includes(action)) {
-      controller.toggle(action === "toggle" ? undefined : action === "expand");
     } else if (action === "start") controller.start();
     else if (action === "turns") controller.directory.toggle();
     else if (action === "prev" || action === "next") controller.select(action === "prev" ? -1 : 1);
@@ -117,11 +155,11 @@ export default function mindfold(pi) {
   };
 
   pi.registerCommand("mindfold", {
-    description: text.command,
+    description: messages(language).command,
     handler: commandHandler,
   });
   pi.registerCommand("compact-thinking", {
-    description: text.alias,
+    description: messages(language).alias,
     handler: commandHandler,
   });
 }

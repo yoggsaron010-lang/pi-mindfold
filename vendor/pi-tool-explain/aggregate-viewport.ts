@@ -20,6 +20,7 @@ type Rect = { x: number; y: number; width: number; height: number };
 type CachedComponent = {
 	children?: object[];
 	mouseLayout?: { width: number; children: { component: object; height: number }[] };
+	childLines?: { width: number; children: object[]; parts: readonly (readonly string[])[] };
 };
 type Scroll = CachedComponent & {
 	scrollTop: number;
@@ -138,8 +139,23 @@ function addRegion(ledger: Ledger, component: object, region: RecordedRegion, ro
 	}
 }
 
+function cachedChildren(container: CachedComponent, width: number): { component: object; height: number }[] | undefined {
+	if (container.childLines && container.childLines.width === width
+		&& Array.isArray(container.childLines.children) && Array.isArray(container.childLines.parts)
+		&& container.childLines.children.length === container.childLines.parts.length) {
+		return container.childLines.children.map((component, index) => ({
+			component,
+			height: Array.isArray(container.childLines!.parts[index]) ? container.childLines!.parts[index].length : -1,
+		}));
+	}
+	if (container.mouseLayout && container.mouseLayout.width === width && Array.isArray(container.mouseLayout.children)) {
+		return container.mouseLayout.children;
+	}
+	return undefined;
+}
+
 /** Ordinary Containers are opaque to LayoutBox. Only their last native render can supply child offsets.
- * A recorded host is also opaque: its replaced render deliberately does not update native mouseLayout. */
+ * A recorded host is also opaque: its replaced render deliberately does not update native layout caches. */
 function walkCached(component: object, width: number, height: number, row: number, top: number, end: number, ledger: Ledger): void {
 	const region = regions.get(component);
 	if (region) {
@@ -147,18 +163,17 @@ function walkCached(component: object, width: number, height: number, row: numbe
 		return;
 	}
 	const container = component as CachedComponent;
-	const cache = container.mouseLayout;
-	if (!cache || cache.width !== width || !Array.isArray(cache.children)
-		|| cache.children.length !== container.children?.length) return;
+	const cacheChildren = cachedChildren(container, width);
+	if (!cacheChildren || cacheChildren.length !== container.children?.length) return;
 	let total = 0;
-	for (let index = 0; index < cache.children.length; index++) {
-		const child = cache.children[index];
+	for (let index = 0; index < cacheChildren.length; index++) {
+		const child = cacheChildren[index];
 		if (child.component !== container.children[index] || !size(child.height)) return;
 		total += child.height;
 	}
 	if (total !== height) return;
 	let offset = row;
-	for (const child of cache.children) {
+	for (const child of cacheChildren) {
 		walkCached(child.component, width, child.height, offset, Math.max(top, offset), Math.min(end, offset + child.height), ledger);
 		offset += child.height;
 	}

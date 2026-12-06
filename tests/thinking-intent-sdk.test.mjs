@@ -16,7 +16,7 @@ const model = { id: "thinking-intent-local-test", name: "Local test", provider: 
 const usage = { input: 1, output: 1, cacheRead: 0, cacheWrite: 0, totalTokens: 2, cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0, total: 0 } };
 const response = (timestamp, content, stopReason = "toolUse") => ({ role: "assistant", timestamp, content, stopReason, api: model.api, provider: model.provider, model: model.id, usage });
 
-test("real streamed SDK events update Thinking intent without extra inference and clear it before tools and final text", async () => {
+test("real streamed SDK events update public intent without extra inference and retain received thinking items", async () => {
   initTheme("dark", false);
   const directory = mkdtempSync(join(tmpdir(), "compact-thinking-stream-"));
   const settingsManager = SettingsManager.inMemory({ defaultTools: ["echo_status"], compaction: { enabled: false } });
@@ -54,8 +54,8 @@ test("real streamed SDK events update Thinking intent without extra inference an
         } else {
           stream.push({ type: "start", partial: response(101, []) });
           stream.push({ type: "thinking_start", contentIndex: 0, partial: response(101, [{ type: "thinking", thinking: "FINAL_PRIVATE_THINKING" }]) });
-          const final = response(101, [{ type: "thinking", thinking: "FINAL_PRIVATE_THINKING" }, { type: "text", text: "# 测试完成\n\n完整最终正文" }], "stop");
-          stream.push({ type: "text_delta", contentIndex: 1, delta: "# 测试完成\n\n完整最终正文", partial: final });
+          const final = response(101, [{ type: "thinking", thinking: "FINAL_PRIVATE_THINKING" }, { type: "text", text: "活动意图：整理验证结论\n\n# 测试完成\n\n完整最终正文" }], "stop");
+          stream.push({ type: "text_delta", contentIndex: 1, delta: "活动意图：整理验证结论\n\n# 测试完成\n\n完整最终正文", partial: final });
           stream.push({ type: "done", reason: "stop", message: final });
         }
         stream.end();
@@ -71,13 +71,17 @@ test("real streamed SDK events update Thinking intent without extra inference an
     });
     await session.prompt("Inspect the fixture then answer");
     assert.equal(inferenceCalls, 2, "only the normal tool turn and final turn are allowed");
-    assert.ok(frames.some((frame) => frame.type === "text_delta" && frame.text.trim() === "Thinking"));
-    assert.ok(frames.some((frame) => frame.text.trim() === "Thinking — 检查流式状态"));
-    assert.ok(frames.filter((frame) => frame.type === "tool_execution_start").every((frame) => !frame.text.includes("Thinking")));
+    assert.ok(frames.some((frame) => /▾ 检查流式状态 · 0 个工具/.test(frame.text)), "complete streamed first line establishes a stage");
+    assert.ok(frames.some((frame) => /▾ 整理验证结论 · 0 个工具/.test(frame.text)), "first line followed by body establishes another stage");
+    assert.ok(frames.every((frame) => !/▾ 检查 ·/.test(frame.text)), "partial phrases are not stage boundaries");
+    assert.ok(frames.some((frame) => frame.type === "thinking_start" && frame.text.includes("Thinking")));
+    assert.ok(frames.some((frame) => /▸ Thinking — 检查流式状态/.test(frame.text)));
+    assert.ok(frames.every((frame) => !frame.text.includes("PRIVATE_SDK_THINKING")));
+    assert.ok(frames.filter((frame) => frame.type === "tool_execution_start").every((frame) => !frame.text.includes("PRIVATE_SDK_THINKING")));
     const next = frames.find((frame) => frame.timestamp === 101);
-    assert.equal(next.text.trim(), "Thinking");
+    assert.doesNotMatch(next.text, /检查流式状态/);
     assert.match(frames.at(-1).text, /完整最终正文/);
-    assert.ok(frames.every((frame) => !frame.text.includes("PRIVATE")));
+    assert.doesNotMatch(frames.at(-1).text, /PRIVATE/);
     assert.ok(inferencePrompts.every((prompt) => prompt.includes("活动意图：")));
     assert.deepEqual(errors, []);
   } finally {

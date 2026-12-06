@@ -36,10 +36,10 @@ const zh = {
   activityGuideline: 'When providing a brief public progress update for a work phase, start that assistant text with its own plain-text line "活动意图：简短中文目的". Use Simplified Chinese, at most 96 characters, and no secrets. This is a public activity description, not reasoning or a request to disclose hidden thought. Provide at most one such line per phase when you can; do not prepend it to a final-only answer or replace the requested answer with a status line. The UI can show Thinking until a public description arrives.',
   missingPayloadIntent: "原始显示数据不可用",
   dialogue: (id) => `对话 ${id}`,
-  shortcut: "展开或折叠当前对话的思考与工具记录",
-  command: "思考与工具显示：toggle / expand / collapse / prev / next / turns / start / status",
-  alias: "思考与工具显示（/mindfold 别名）：toggle / expand / collapse / prev / next / turns / start / status",
-  usage: "用法：/mindfold [toggle|expand|collapse|prev|next|turns|start|status]",
+
+  command: "思考与工具显示：prev / next / turns / start / status",
+  alias: "思考与工具显示（/mindfold 别名）：prev / next / turns / start / status",
+  usage: "用法：/mindfold [prev|next|turns|start|status]",
   status: (groups, tools, skipped) => `Mindfold：${groups} 次对话，${tools} 个工具已启用中文意图${skipped.length ? `；保留原参数约定：${skipped.join(", ")}` : ""}`,
 };
 
@@ -55,10 +55,10 @@ const en = {
   activityGuideline: 'When providing a brief public progress update for a work phase, start that assistant text with its own plain-text line "Activity intent: short purpose in English". Use English, at most 96 characters, and no secrets. This is a public activity description, not reasoning or a request to disclose hidden thought. Provide at most one such line per phase when you can; do not prepend it to a final-only answer or replace the requested answer with a status line. The UI can show Thinking until a public description arrives.',
   missingPayloadIntent: "Saved display data unavailable",
   dialogue: (id) => `Dialogue ${id}`,
-  shortcut: "Expand or collapse thinking and tool history for the current dialogue",
-  command: "Thinking and tool display: toggle / expand / collapse / prev / next / turns / start / status",
-  alias: "Thinking and tool display (alias of /mindfold): toggle / expand / collapse / prev / next / turns / start / status",
-  usage: "Usage: /mindfold [toggle|expand|collapse|prev|next|turns|start|status]",
+
+  command: "Thinking and tool display: prev / next / turns / start / status",
+  alias: "Thinking and tool display (alias of /mindfold): prev / next / turns / start / status",
+  usage: "Usage: /mindfold [prev|next|turns|start|status]",
   status: (groups, tools, skipped) => `Mindfold: ${groups} dialogue(s), ${tools} tool(s) with English intent${skipped.length ? `; original parameter contracts kept: ${skipped.join(", ")}` : ""}`,
 };
 

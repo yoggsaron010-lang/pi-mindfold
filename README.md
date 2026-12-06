@@ -3,47 +3,48 @@
 Keep Pi conversations readable, then jump straight to the answer you need.
 
 [![npm version](https://img.shields.io/npm/v/pi-mindfold.svg)](https://www.npmjs.com/package/pi-mindfold)
-[![Pi compatibility](https://img.shields.io/badge/Pi-1.0.0%20%7C%201.3.0-blue.svg)](./COMPATIBILITY.md)
+[![Pi compatibility](https://img.shields.io/badge/Pi-1.5.0%20%7C%201.8.0-blue.svg)](./COMPATIBILITY.md)
 [![License: MIT](https://img.shields.io/badge/License-MIT-yellow.svg)](./LICENSE)
 
 [简体中文](./README.zh-CN.md) · [Features](#features) · [Install and run](#install-and-run) · [Controls](#controls)
 
-Mindfold is an extension for [Pi Coding Agent](https://github.com/earendil-works/pi). It folds long thinking and tool output into one current activity, shows why that activity is happening, and keeps the assistant's response readable. When a conversation grows, open **Turns** to find an earlier request by its purpose and jump to its answer.
+Mindfold is an extension for [Pi Coding Agent](https://github.com/earendil-works/pi). It organizes each turn's thinking, stages, and tool details into an indented collapsible tree with short intent labels while keeping the assistant's response readable. When a conversation grows, open **Turns** to find an earlier request by its purpose and jump straight to its answer.
 
 ## See it in action
 
-### Collapse: follow the current activity
+### Folding: indented stages and tool details
 
-Thinking and tool cards replace each other as work progresses. Earlier activity stays folded while the assistant's text remains visible.
+Live work stays visible in an indented tree while running, then auto-folds on completion with the answer outside. Click any record, stage, Thinking, or tool summary header to inspect details in place.
 
 <p align="center">
-  <img src="./assets/demo-collapse.gif" alt="Collapse demo: thinking and tool cards replace each other while the final response remains visible" width="960">
+  <img src="./assets/demo-collapse.gif" alt="Folding demo: live indented stages and tool summaries auto-fold on completion, then expand on click" width="960">
 </p>
 
 ### Turns: find an earlier answer
 
-Open **Turn History**, choose a request by its short intent summary, and jump to that turn's response.
+Open **Turn History**, browse requests by their one-sentence intent summary, and jump between earlier answers with keys or clicks.
 
 <p align="center">
-  <img src="./assets/demo-turns.gif" alt="Turns demo: open the request directory and jump between three earlier responses" width="960">
+  <img src="./assets/demo-turns.gif" alt="Turns demo: open Turn History and jump directly between three response bodies" width="960">
 </p>
 
 ## Features
 
-- **One current activity** — see thinking or the latest started tool, with a short purpose label.
-- **Readable answers** — keep assistant text visible while earlier thinking and tool cards stay folded.
-- **Full history on demand** — expand a turn's received thinking, tools, results, and nested tool calls.
-- **Useful scroll positions** — expand at the turn's end; use `↑` to revisit its beginning.
-- **A directory of requests** — browse intent summaries and jump directly to earlier answers.
+- **Whole-turn records** — stay open while working and fold automatically at settlement, leaving the final answer readable outside.
+- **Indented stages** — organize work under explicit public progress labels, shifting each nested level (`record → stage → Thinking / tools → details`) two spaces right.
+- **Grouped tool summaries** — adjacent matching calls in the same batch and stage share one summary; click to open all members' native Pi details in place.
+- **Independent Thinking disclosure** — each assistant message starts with one `▸ Thinking — <intent>` row; click to show or fold API-returned thinking.
+- **Safe pending approvals** — interactive tool calls show `[needs attention]` and stay visible even when parent headers are folded.
+- **A directory of requests** — open **Turns** (`‹ 1/3 ›  [Turns]`) to browse intent summaries and jump straight to earlier response bodies.
 - **Automatic intent language** — Chinese requests get Chinese labels; other languages get English labels.
-- **Session recovery** — retain saved intent summaries and tool records when reloading or resuming.
+- **Session recovery** — retain saved turn summaries and tool records across reloads and session resumption.
 - **No extra model requests** — generate intent labels within normal responses and tool calls.
 
 ## Install and run
 
 ### 1. Install the extension
 
-You need Node.js **22.19 or newer** and a working [Pi CLI installation](https://github.com/earendil-works/pi#readme). Mindfold is tested with Pi **1.0.0** and **1.3.0**, using one active CLI session per process.
+You need Node.js **22.19 or newer** and a working [Pi CLI installation](https://github.com/earendil-works/pi#readme). Mindfold is tested with Pi **1.5.0** and **1.8.0**, using one active CLI session per process; see [compatibility](./COMPATIBILITY.md).
 
 ```sh
 pi install npm:pi-mindfold
@@ -67,12 +68,12 @@ Choose one installation source so Pi loads one copy of Mindfold.
 ### 2. Start Pi
 
 ```sh
-pi
+pi --tui-mode fullscreen
 ```
 
 If Pi is already running, enter `/reload` to load the extension. Restart Pi if you also upgraded Pi itself. Use your existing Pi model connection; Mindfold needs no additional API key.
 
-For clickable buttons, the Turns menu, and automatic scroll positioning, use Pi's **fullscreen** mode. If needed, set `"tuiMode": "fullscreen"` in `~/.pi/agent/settings.json` and restart Pi. On Windows, that file is at `%USERPROFILE%\.pi\agent\settings.json`. Regular mode supports folding through the shortcut and slash commands; it leaves scrolling to the terminal.
+For clickable headers, the Turns menu, and automatic scroll positioning, use Pi's **fullscreen** mode. To make it default, set `"tuiMode": "fullscreen"` in `~/.pi/agent/settings.json` (on Windows, `%USERPROFILE%\.pi\agent\settings.json`) and restart Pi. Regular mode still shows summaries, while scrolling and mouse interactions depend on fullscreen mode.
 
 ### 3. Send a request
 
@@ -85,47 +86,45 @@ Inspect this project and explain how to run its tests.
 The control bar appears above the editor:
 
 ```text
-[Collapse]  ‹ 1/3 ›  [Turns]  Ctrl+Alt+T
+‹ 1/3 ›  [Turns]
 ```
 
 `1/3` means turn 1 is selected out of 3 available turns. A turn covers one user request and the tool work needed to answer it.
 
 ## Use Mindfold
 
-### Follow work in Collapse mode
+### Follow a turn as an indented tree
 
-New requests start collapsed. Thinking first appears as `Thinking`; when the model supplies a public progress label, it becomes something like:
-
-```text
-Thinking — Check the test setup
-```
-
-A tool starting replaces that label with its tool card and intent:
+Active turns stay expanded as work streams in, shifting each nested level two spaces right so structure stays clear at a glance:
 
 ```text
-read package.json
-  ↳ Find the test command
+▾ Working · 4 tools
+  ▸ Inspect project structure · 2 tools
+  ▾ Verify changes · 2 tools
+    ▸ Thinking — Verify changes
+    ▸ ✓ read — Find the test command
+    ▸ running nushell — Run the tests
+
+Answer body…
+
+‹ 1/3 ›  [Turns]
 ```
 
-For parallel tools, the latest started tool remains the current activity even if an older one finishes later. When the request finishes, the thinking placeholder disappears and the last tool card remains beside the assistant's response.
+When a request settles, its turn record folds into `▸ Worked · …` (with elapsed time and any failure or interruption markers) while the answer stays visible outside. Only final settlement closes an automatic record; tool loops and retries stay open until completion.
 
-If the model provides no progress label, `Thinking` stays as-is. Tool calls without an intent use a short fallback label.
+Click any turn, stage, Thinking, or tool summary header to toggle it manually. Closing and reopening a record or stage preserves each child's open state, and manual choices override automatic closing at settlement.
 
-### Expand a turn and revisit its beginning
+### Inspect Thinking and tool details
 
-Click `[Collapse]` or press `Ctrl+Alt+T` to reveal the selected turn's history:
+Click `▸ Thinking — <public intent>` (or `▸ Thinking` when no intent was provided) to reveal API-returned thinking in place for that assistant message, then click again to fold it. Click any tool summary to open native Pi arguments, results, and nested tool calls directly beneath it, also shifted two spaces deeper.
 
-```text
-[Expanded] ↑  ‹ 1/3 ›  [Turns]  Ctrl+Alt+T
-```
+Adjacent calls in the same batch, stage, and parent share one summary when their tool names and explicit intents match; clicking that summary expands every member's native block cleanly, keeping editor focus intact. Pending interactive calls show `[needs attention]` so approval controls never vanish behind collapsed parents.
 
-Expansion scrolls to **that turn's end**, so you can read the output immediately. Click `↑` to go back to its earliest thinking or tool activity. Collapse again to keep your current position in the response where possible; when viewing thinking or tools, collapsing returns to the turn's end. The editor keeps focus.
-
-Expansion shows the thinking and tool output Pi actually received. Content already truncated by a tool or withheld by a model is unavailable.
+Only content Pi actually received can be shown. Content already truncated by a tool or withheld by a model cannot be recovered. Use `/mindfold start` to jump to the start of the selected turn's thinking or tool activity.
 
 ### Browse requests with Turns
 
-Click `[Turns]` or enter `/mindfold turns`. The directory opens upward, showing a turn number and a one-sentence description of the user's goal.
+Click `[Turns]` or enter `/mindfold turns`. The directory opens upward, showing each turn number and a one-sentence summary of the user's goal.
 
 - Click a row, or use `↑` / `↓` and `Enter`, to jump to its response.
 - Use the mouse wheel to browse; the menu shows up to eight entries at a time.
@@ -134,21 +133,22 @@ Click `[Turns]` or enter `/mindfold turns`. The directory opens upward, showing 
 
 New turn summaries come from the model's normal response. Older turns and responses without a summary show a short preview of the original user message. Labels use a few output tokens and require no separate model call.
 
-For adjacent turns, click `‹` or `›`. Both the arrows and Turns entries jump to the **start of the response body**, preserving that turn's expanded or collapsed state. Navigation covers the active session branch and the turns retained after context compaction.
+For adjacent turns, click `‹` or `›`. Both the arrows and Turns entries jump to the **start of the response body**, preserving manual fold states. Navigation covers the active session branch and the turns retained after context compaction.
 
 ## Controls
 
-| Action | Button or shortcut | Command |
+| Action | Button | Command |
 |---|---|---|
-| Toggle the selected turn | `[Collapse]` / `[Expanded]`, `Ctrl+Alt+T` | `/mindfold toggle` |
-| Expand and read the turn's end | Click `[Collapse]` | `/mindfold expand` |
-| Collapse the selected turn | Click `[Expanded]` | `/mindfold collapse` |
-| Go to the turn's beginning | `↑` beside `[Expanded]` | `/mindfold start` |
+| Open or fold the whole record | Click its header | — |
+| Open or fold a stage | Click its stage header | — |
+| Open or fold a tool group's native details | Click its summary | — |
+| Open or fold one message's Thinking | Click its Thinking summary | — |
+| Go to the earliest thinking or tool activity | — | `/mindfold start` |
 | Jump to the previous / next answer | `‹` / `›` | `/mindfold prev`, `/mindfold next` |
 | Open or close the request directory | `[Turns]` | `/mindfold turns` |
 | Check extension status | — | `/mindfold status` |
 
-`/mindfold` alone also toggles the selected turn. `/compact-thinking` is an alias.
+`/mindfold` alone toggles Turns. `/compact-thinking` accepts the same arguments as a compatibility alias.
 
 ## Resume, back up, or remove
 
